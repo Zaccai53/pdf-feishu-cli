@@ -1,0 +1,1072 @@
+#!/usr/bin/env node
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const readline = require("readline");
+const { spawnSync } = require("child_process");
+
+function usage() {
+  return `
+Usage:
+  node src/migrate-invoice-attachments.js --sheet-url <url> --base-url <url>
+
+  node src/migrate-invoice-attachments.js --direction base-to-sheet --base-url <url> --sheet-url <url>
+
+  node src/migrate-invoice-attachments.js \\
+    --sheet-url <url> --sheet-id <sheetId> --range A2:D100 \\
+    --attachment-col D \\
+    --base-token <baseToken> --table-id <tbl...|tableName> \\
+    --base-attachment-field 附件 \\
+    --title-field 标题 \\
+    --field-map '{"A":"发票号码","B":"开票日期","C":"金额"}'
+
+Options:
+  --direction                        sheet-to-base (default) | base-to-sheet.
+  --sheet-url, --spreadsheet-token   Source spreadsheet URL or token.
+  --base-url                         Target Base URL.
+  --sheet-id                         Source sheet ID.
+  --range                            Source range, e.g. A2:D100 or sheetId!A2:D100.
+  --header-range                     Interactive mode header range. Default: A1:Z1.
+  --attachment-col                   Attachment column as an absolute letter (D) or 1-based index in range.
+  --base-token                       Target Base token.
+  --table-id                         Target Base table ID or table name.
+  --base-attachment-field            Target Base attachment field ID or name.
+  --field-map                        JSON object mapping source columns to Base fields.
+  --title-field                      Optional Base text field used when creating records.
+  --title-template                   Template for title field. Default: 发票 {{row}}.
+  --record-id-col                    Upload to existing Base records using record_id from this source column.
+  --state-file                       Resume checkpoint file. Default: auto-generated under ./.migration-state/.
+  --download-dir                     Reverse mode local attachment output directory.
+  --sheet-start-row                  Reverse mode first target row. Default: 2.
+  --sheet-attachment-col             Reverse mode target Sheet column for attachment file names.
+  --base-view-id                     Reverse mode optional Base view ID or name.
+  --identity                         lark-cli identity: user or bot. Default: user.
+  --temp-dir                         Download cache directory. Default: OS temp dir.
+  --dry-run                          Read source data and print the migration plan without writes.
+  --yes                              In interactive mode, execute after the preview instead of stopping at dry-run.
+`;
+}
+
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const item = argv[i];
+    if (!item.startsWith("--")) {
+      throw new Error(`Unexpected argument: ${item}`);
+    }
+    const key = item.slice(2);
+    if (key === "dry-run" || key === "help" || key === "yes") {
+      args[key] = true;
+      continue;
+    }
+    const value = argv[i + 1];
+    if (!value || value.startsWith("--")) {
+      throw new Error(`Missing value for --${key}`);
+    }
+    args[key] = value;
+    i += 1;
+  }
+  return args;
+}
+
+function createPrompter() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  return {
+    ask(question) {
+      return new Promise((resolve) => rl.question(question, (answer) => resolve(answer.trim())));
+    },
+    close() {
+      rl.close();
+    },
+  };
+}
+
+async function askText(prompter, label, defaultValue = "") {
+  const suffix = defaultValue ? ` [${defaultValue}]` : "";
+  const answer = await prompter.ask(`${label}${suffix}: `);
+  return answer || defaultValue;
+}
+
+async function askChoice(prompter, label, choices, options = {}) {
+  if (!choices.length) throw new Error(`No choices available for ${label}`);
+  console.log(`\n${label}`);
+  choices.forEach((choice, index) => {
+    const extra = choice.detail ? ` - ${choice.detail}` : "";
+    console.log(`  ${index + 1}. ${choice.label}${extra}`);
+  });
+  const defaultIndex = options.defaultIndex ?? 0;
+  while (true) {
+    const answer = await prompter.ask(`请选择编号 [${defaultIndex + 1}]: `);
+    if (answer) {
+      const matched = choices.find((choice) => {
+        const value = String(choice.value || "").toLowerCase();
+        const choiceLabel = String(choice.label || "").toLowerCase();
+        const needle = answer.toLowerCase();
+        return value === needle || choiceLabel === needle || choiceLabel.startsWith(`${needle}:`);
+      });
+      if (matched) return matched.value;
+    }
+    const index = answer ? Number(answer) - 1 : defaultIndex;
+    if (Number.isInteger(index) && index >= 0 && index < choices.length) {
+      return choices[index].value;
+    }
+    console.log("输入无效，请重新选择。");
+  }
+}
+
+async function askYesNo(prompter, label, defaultValue = false) {
+  const suffix = defaultValue ? "Y/n" : "y/N";
+  const answer = (await prompter.ask(`${label} [${suffix}]: `)).toLowerCase();
+  if (!answer) return defaultValue;
+  return answer === "y" || answer === "yes";
+}
+
+function runLark(args, options = {}) {
+  const result = spawnSync("lark-cli", args, {
+    cwd: options.cwd || process.cwd(),
+    encoding: "utf8",
+    maxBuffer: 50 * 1024 * 1024,
+  });
+
+  const stdout = result.stdout ? result.stdout.trim() : "";
+  const stderr = result.stderr ? result.stderr.trim() : "";
+  const parsed = parseJson(stdout) || parseJson(stderr);
+
+  if (result.status !== 0) {
+    const message = parsed?.error?.message || stderr || stdout || `exit ${result.status}`;
+    throw new Error(`lark-cli ${args.join(" ")} failed: ${message}`);
+  }
+
+  if (!options.allowEmpty && !stdout) {
+    throw new Error(`lark-cli ${args.join(" ")} returned empty output`);
+  }
+
+  return parsed || stdout;
+}
+
+function parseJson(text) {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function extractTokenFromUrl(url, kind) {
+  if (!url) return "";
+  const patterns = kind === "base"
+    ? [/\/base\/([^/?#]+)/, /[?&]base_token=([^&#]+)/]
+    : [/\/sheets\/([^/?#]+)/, /[?&]spreadsheet_token=([^&#]+)/];
+  for (const pattern of patterns) {
+    const match = String(url).match(pattern);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return "";
+}
+
+function extractQueryParam(url, key) {
+  try {
+    return new URL(url).searchParams.get(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function colToNumber(col) {
+  const text = String(col).trim().toUpperCase();
+  if (/^\d+$/.test(text)) return Number(text);
+  if (!/^[A-Z]+$/.test(text)) throw new Error(`Invalid column: ${col}`);
+  let n = 0;
+  for (const ch of text) n = n * 26 + ch.charCodeAt(0) - 64;
+  return n;
+}
+
+function numberToCol(n) {
+  let value = Number(n);
+  let out = "";
+  while (value > 0) {
+    const rem = (value - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    value = Math.floor((value - 1) / 26);
+  }
+  return out;
+}
+
+function parseRange(range) {
+  const clean = range.includes("!") ? range.split("!").pop() : range;
+  const match = clean.match(/^([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/);
+  if (!match) throw new Error(`Unsupported range: ${range}`);
+  return {
+    startCol: colToNumber(match[1]),
+    startRow: Number(match[2]),
+  };
+}
+
+function sourceIndex(column, rangeInfo) {
+  const n = colToNumber(column);
+  const index = /^[A-Za-z]+$/.test(String(column).trim())
+    ? n - rangeInfo.startCol
+    : n - 1;
+  if (index < 0) throw new Error(`Column ${column} is outside the source range`);
+  return index;
+}
+
+function sourceColumnLetter(index, rangeInfo) {
+  return numberToCol(rangeInfo.startCol + index);
+}
+
+function findValues(payload) {
+  const candidates = [];
+  function visit(value, key = "") {
+    if (!value) return;
+    if (Array.isArray(value)) {
+      if (
+        value.length > 0 &&
+        value.every((row) => Array.isArray(row)) &&
+        (key === "values" || key === "valueRange" || candidates.length === 0)
+      ) {
+        candidates.push(value);
+      }
+      value.forEach((item) => visit(item));
+      return;
+    }
+    if (typeof value === "object") {
+      Object.entries(value).forEach(([k, v]) => visit(v, k));
+    }
+  }
+  visit(payload);
+  if (!candidates.length) {
+    throw new Error("Could not find a 2D values array in lark-cli sheets +read output");
+  }
+  return candidates[0];
+}
+
+function collectObjects(payload, predicate) {
+  const out = [];
+  const seen = new Set();
+  function visit(value) {
+    if (!value) return;
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (typeof value !== "object") return;
+    if (predicate(value)) {
+      const key = JSON.stringify(value);
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(value);
+      }
+    }
+    Object.values(value).forEach(visit);
+  }
+  visit(payload);
+  return out;
+}
+
+function extractSheets(info) {
+  return collectObjects(info, (item) => item.sheet_id || item.sheetId).map((item) => ({
+    id: item.sheet_id || item.sheetId,
+    title: item.title || item.name || item.sheet_name || item.sheetName || item.sheet_id || item.sheetId,
+    rowCount: item.row_count || item.rowCount || item.grid_properties?.row_count || item.gridProperties?.rowCount,
+    columnCount: item.column_count || item.columnCount || item.grid_properties?.column_count || item.gridProperties?.columnCount,
+  }));
+}
+
+function extractTables(payload) {
+  return collectObjects(payload, (item) => item.table_id || item.tableId || (item.id && item.name)).map((item) => ({
+    id: item.table_id || item.tableId || item.id,
+    name: item.name || item.table_name || item.tableName || item.table_id || item.tableId || item.id,
+  }));
+}
+
+function extractFields(payload) {
+  return collectObjects(payload, (item) => item.field_id || item.fieldId || (item.id && item.name)).map((item) => ({
+    id: item.field_id || item.fieldId || item.id,
+    name: item.field_name || item.fieldName || item.name || item.field_id || item.fieldId || item.id,
+    type: item.type || item.field_type || item.fieldType || item.ui_type || item.uiType || "",
+  }));
+}
+
+function extractAttachments(value) {
+  const found = [];
+  const seen = new Set();
+  const tokenKeys = new Set(["file_token", "fileToken", "token", "fileTokenId"]);
+  const nameKeys = new Set(["name", "file_name", "fileName", "title", "text"]);
+
+  function add(token, name) {
+    if (!token || seen.has(token)) return;
+    seen.add(token);
+    found.push({ token, name: sanitizeName(name || `${token}.pdf`) });
+  }
+
+  function visit(node) {
+    if (!node) return;
+    if (typeof node === "string") {
+      const text = node.trim();
+      if (/^[A-Za-z][A-Za-z0-9_-]{20,}$/.test(text)) add(text);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (typeof node === "object") {
+      const token = node.file_token || node.fileToken || node.token || node.fileTokenId;
+      const name = node.name || node.file_name || node.fileName || node.title || node.text;
+      if (token) {
+        add(String(token), name ? String(name) : undefined);
+        return;
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (!tokenKeys.has(key) && !nameKeys.has(key)) visit(child);
+      }
+    }
+  }
+
+  visit(value);
+  return found;
+}
+
+function sanitizeName(name) {
+  return String(name).replace(/[\\/:*?"<>|]/g, "_").slice(0, 180);
+}
+
+function renderTemplate(template, rowNumber) {
+  return template.replace(/\{\{\s*row\s*\}\}/g, String(rowNumber));
+}
+
+function buildRows(values, args, rangeInfo) {
+  const attachmentIndex = sourceIndex(args["attachment-col"], rangeInfo);
+  const recordIdIndex = args["record-id-col"] ? sourceIndex(args["record-id-col"], rangeInfo) : null;
+  const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
+  const mappedFields = Object.values(fieldMap);
+  const titleField = args["title-field"];
+  const fields = [...mappedFields];
+  if (!recordIdIndex && titleField && !fields.includes(titleField)) fields.push(titleField);
+  if (!recordIdIndex && fields.length === 0) {
+    throw new Error("Creating Base records requires --field-map and/or --title-field. Use --record-id-col for existing records.");
+  }
+
+  return values.map((row, offset) => {
+    const rowNumber = rangeInfo.startRow + offset;
+    const attachments = extractAttachments(row[attachmentIndex]);
+    const cells = {};
+    for (const [srcCol, baseField] of Object.entries(fieldMap)) {
+      cells[baseField] = normalizeCell(row[sourceIndex(srcCol, rangeInfo)]);
+    }
+    if (!recordIdIndex && titleField && cells[titleField] == null) {
+      cells[titleField] = renderTemplate(args["title-template"] || "发票 {{row}}", rowNumber);
+    }
+    return {
+      rowNumber,
+      cells,
+      attachments,
+      recordId: recordIdIndex == null ? null : String(row[recordIdIndex] || "").trim(),
+    };
+  });
+}
+
+function normalizeCell(value) {
+  if (value == null || value === "") return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  return JSON.stringify(value);
+}
+
+function valueToSheetText(value) {
+  if (value == null || value === "") return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.map(valueToSheetText).filter((item) => item !== "").join(", ");
+  }
+  if (typeof value === "object") {
+    if (value.text) return String(value.text);
+    if (value.name) return String(value.name);
+    if (value.value) return valueToSheetText(value.value);
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
+function createRecord(row, args) {
+  if (args["record-id-col"]) {
+    if (!row.recordId) throw new Error(`Row ${row.rowNumber} has attachments but no record_id`);
+    return row.recordId;
+  }
+
+  const fields = Object.keys(row.cells || {});
+  const body = {
+    fields,
+    rows: [fields.map((field) => row.cells[field] ?? null)],
+  };
+  const output = runLark([
+    "base",
+    "+record-batch-create",
+    "--as",
+    args.identity,
+    "--base-token",
+    args["base-token"],
+    "--table-id",
+    args["table-id"],
+    "--json",
+    JSON.stringify(body),
+  ]);
+  const ids = extractRecordIds(output);
+  if (ids.length !== 1) {
+    throw new Error(`Created ${ids.length} records for row ${row.rowNumber}; cannot safely continue`);
+  }
+  return ids[0];
+}
+
+function extractRecordIds(output) {
+  if (Array.isArray(output?.record_id_list)) return output.record_id_list;
+  if (Array.isArray(output?.data?.record_id_list)) return output.data.record_id_list;
+  const ids = [];
+  function visit(value) {
+    if (!value) return;
+    if (Array.isArray(value)) return value.forEach(visit);
+    if (typeof value === "object") {
+      if (typeof value.record_id === "string") ids.push(value.record_id);
+      Object.values(value).forEach(visit);
+    }
+  }
+  visit(output);
+  return [...new Set(ids)];
+}
+
+function defaultStateFile(args) {
+  const key = [
+    args["sheet-url"] || args["spreadsheet-token"],
+    args["sheet-id"],
+    args.range,
+    args["base-token"],
+    args["table-id"],
+    args["base-attachment-field"],
+  ].join("|");
+  const digest = crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
+  return path.resolve(".migration-state", `invoice-migration-${digest}.json`);
+}
+
+function defaultReverseStateFile(args) {
+  const key = [
+    "base-to-sheet",
+    args["base-token"],
+    args["table-id"],
+    args["base-attachment-field"],
+    args["sheet-url"] || args["spreadsheet-token"],
+    args["sheet-id"],
+    args["sheet-attachment-col"],
+    args["sheet-start-row"],
+  ].join("|");
+  const digest = crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
+  return path.resolve(".migration-state", `invoice-reverse-${digest}.json`);
+}
+
+function loadState(file) {
+  if (!fs.existsSync(file)) {
+    return { rows: {} };
+  }
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function saveState(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+}
+
+function migrateRows(rows, args) {
+  const tempRoot = path.resolve(args["temp-dir"] || fs.mkdtempSync(path.join(os.tmpdir(), "feishu-invoices-")));
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
+  const state = loadState(stateFile);
+  state.rows ||= {};
+
+  console.log(`Resume state: ${stateFile}`);
+
+  for (const row of rows) {
+    if (!row.attachments.length) continue;
+    const rowKey = String(row.rowNumber);
+    const rowState = state.rows[rowKey] || { uploadedTokens: {} };
+    rowState.uploadedTokens ||= {};
+
+    if (rowState.complete) {
+      console.log(`Row ${row.rowNumber}: already complete, skipping`);
+      continue;
+    }
+
+    if (!rowState.recordId) {
+      rowState.recordId = createRecord(row, args);
+      state.rows[rowKey] = rowState;
+      saveState(stateFile, state);
+      console.log(`Row ${row.rowNumber}: created record ${rowState.recordId}`);
+    } else {
+      console.log(`Row ${row.rowNumber}: reusing record ${rowState.recordId}`);
+    }
+    row.recordId = rowState.recordId;
+
+    for (let index = 0; index < row.attachments.length; index += 1) {
+      const attachment = row.attachments[index];
+      if (rowState.uploadedTokens[attachment.token]) {
+        console.log(`Row ${row.rowNumber} attachment ${index + 1}/${row.attachments.length}: already uploaded, skipping`);
+        continue;
+      }
+      const localFile = `${row.rowNumber}-${attachment.name}`;
+      const progress = `${index + 1}/${row.attachments.length}`;
+      console.log(`Row ${row.rowNumber} attachment ${progress}: downloading ${attachment.name}`);
+      runLark([
+        "docs",
+        "+media-download",
+        "--as",
+        args.identity,
+        "--token",
+        attachment.token,
+        "--output",
+        `./${localFile}`,
+        "--overwrite",
+      ], { cwd: tempRoot });
+      console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
+      runLark([
+        "base",
+        "+record-upload-attachment",
+        "--as",
+        args.identity,
+        "--base-token",
+        args["base-token"],
+        "--table-id",
+        args["table-id"],
+        "--record-id",
+        row.recordId,
+        "--field-id",
+        args["base-attachment-field"],
+        "--file",
+        `./${localFile}`,
+        "--name",
+        attachment.name,
+      ], { allowEmpty: true, cwd: tempRoot });
+      rowState.uploadedTokens[attachment.token] = {
+        name: attachment.name,
+        uploadedAt: new Date().toISOString(),
+      };
+      saveState(stateFile, state);
+    }
+    rowState.complete = true;
+    saveState(stateFile, state);
+  }
+}
+
+function extractBaseRows(payload) {
+  const data = payload?.data || payload;
+  const rows = data?.data || data?.records || data?.items || [];
+  const fields = data?.fields || [];
+  const recordIds = data?.record_id_list || rows.map((row) => row.record_id || row.recordId || "");
+
+  if (Array.isArray(rows) && rows.every((row) => Array.isArray(row))) {
+    return rows.map((row, index) => ({
+      recordId: recordIds[index] || `row_${index + 1}`,
+      cells: Object.fromEntries(fields.map((field, fieldIndex) => [field, row[fieldIndex]])),
+    }));
+  }
+
+  return rows.map((record, index) => ({
+    recordId: record.record_id || record.recordId || recordIds[index] || `row_${index + 1}`,
+    cells: record.fields || record.cell_values || record,
+  }));
+}
+
+function listBaseRows(args, fields) {
+  const rows = [];
+  let offset = 0;
+  while (true) {
+    const command = [
+      "base",
+      "+record-list",
+      "--as",
+      args.identity,
+      "--base-token",
+      args["base-token"],
+      "--table-id",
+      args["table-id"],
+      "--format",
+      "json",
+      "--limit",
+      "200",
+      "--offset",
+      String(offset),
+    ];
+    if (args["base-view-id"]) command.push("--view-id", args["base-view-id"]);
+    fields.forEach((field) => command.push("--field-id", field));
+
+    const output = runLark(command);
+    rows.push(...extractBaseRows(output));
+    const data = output?.data || {};
+    if (!data.has_more) break;
+    offset += 200;
+  }
+  return rows;
+}
+
+function buildReverseRows(baseRows, args) {
+  const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
+  return baseRows.map((record, index) => {
+    const attachments = extractAttachments(record.cells[args["base-attachment-field"]]);
+    const sheetCells = {};
+    for (const [baseField, sheetCol] of Object.entries(fieldMap)) {
+      sheetCells[sheetCol] = valueToSheetText(record.cells[baseField]);
+    }
+    sheetCells[args["sheet-attachment-col"]] = attachments.map((item) => item.name).join("\n");
+    return {
+      recordId: record.recordId,
+      sheetRow: Number(args["sheet-start-row"] || 2) + index,
+      attachments,
+      sheetCells,
+    };
+  });
+}
+
+function writeSheetCell(args, col, rowNumber, value) {
+  runLark([
+    "sheets",
+    "+write",
+    "--as",
+    args.identity,
+    "--sheet-id",
+    args["sheet-id"],
+    "--range",
+    `${col}${rowNumber}`,
+    "--values",
+    JSON.stringify([[value]]),
+    ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+  ], { allowEmpty: true });
+}
+
+function migrateReverseRows(rows, args) {
+  const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
+  fs.mkdirSync(downloadRoot, { recursive: true });
+  const stateFile = path.resolve(args["state-file"] || defaultReverseStateFile(args));
+  const state = loadState(stateFile);
+  state.records ||= {};
+  console.log(`Resume state: ${stateFile}`);
+  console.log(`Attachment files: ${downloadRoot}`);
+
+  for (const row of rows) {
+    const recordState = state.records[row.recordId] || { downloadedTokens: {}, writtenCells: {} };
+    recordState.downloadedTokens ||= {};
+    recordState.writtenCells ||= {};
+
+    for (let index = 0; index < row.attachments.length; index += 1) {
+      const attachment = row.attachments[index];
+      if (recordState.downloadedTokens[attachment.token]) {
+        console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: already downloaded, skipping`);
+        continue;
+      }
+      const recordDir = path.join(downloadRoot, sanitizeName(row.recordId));
+      fs.mkdirSync(recordDir, { recursive: true });
+      const localFile = `${index + 1}-${attachment.name}`;
+      console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: downloading ${attachment.name}`);
+      runLark([
+        "docs",
+        "+media-download",
+        "--as",
+        args.identity,
+        "--token",
+        attachment.token,
+        "--output",
+        `./${localFile}`,
+        "--overwrite",
+      ], { cwd: recordDir });
+      recordState.downloadedTokens[attachment.token] = {
+        name: attachment.name,
+        path: path.join(recordDir, localFile),
+        downloadedAt: new Date().toISOString(),
+      };
+      state.records[row.recordId] = recordState;
+      saveState(stateFile, state);
+    }
+
+    for (const [col, value] of Object.entries(row.sheetCells)) {
+      if (recordState.writtenCells[col]) continue;
+      console.log(`Record ${row.recordId}: writing ${col}${row.sheetRow}`);
+      writeSheetCell(args, col, row.sheetRow, value);
+      recordState.writtenCells[col] = { row: row.sheetRow, writtenAt: new Date().toISOString() };
+      state.records[row.recordId] = recordState;
+      saveState(stateFile, state);
+    }
+    recordState.complete = true;
+    saveState(stateFile, state);
+  }
+}
+
+function required(args, names) {
+  for (const name of names) {
+    if (!args[name]) throw new Error(`Missing --${name}`);
+  }
+}
+
+async function interactiveSetup(args) {
+  const prompter = createPrompter();
+  try {
+    if (!args["sheet-url"] && !args["spreadsheet-token"]) {
+      args["sheet-url"] = await askText(prompter, "源 Sheet URL");
+    }
+    if (!args["base-url"] && !args["base-token"]) {
+      args["base-url"] = await askText(prompter, "目标 Base URL");
+    }
+    args["base-token"] ||= extractTokenFromUrl(args["base-url"], "base");
+    args["spreadsheet-token"] ||= extractTokenFromUrl(args["sheet-url"], "sheet");
+    if (!args["base-token"]) throw new Error("无法从 Base URL 解析 base token，请改用 --base-token。");
+
+    const sheetInfo = runLark([
+      "sheets",
+      "+info",
+      "--as",
+      args.identity,
+      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ]);
+    const sheets = extractSheets(sheetInfo);
+    const urlSheetId = extractQueryParam(args["sheet-url"], "sheet");
+    const defaultSheetIndex = Math.max(0, sheets.findIndex((sheet) => sheet.id === urlSheetId));
+    const sheet = await askChoice(prompter, "选择源工作表", sheets.map((item) => ({
+      label: item.title,
+      detail: item.id,
+      value: item,
+    })), { defaultIndex: defaultSheetIndex });
+    args["sheet-id"] = sheet.id;
+
+    const headerRange = await askText(prompter, "表头范围", args["header-range"] || "A1:Z1");
+    const headerValues = findValues(runLark([
+      "sheets",
+      "+read",
+      "--as",
+      args.identity,
+      "--sheet-id",
+      args["sheet-id"],
+      "--range",
+      headerRange,
+      "--value-render-option",
+      "FormattedValue",
+      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ]))[0] || [];
+    const headerInfo = parseRange(headerRange);
+    const sourceColumns = headerValues.map((value, index) => ({
+      col: sourceColumnLetter(index, headerInfo),
+      label: `${sourceColumnLetter(index, headerInfo)}: ${String(value || "(空表头)")}`,
+      header: String(value || "").trim(),
+    })).filter((item) => item.header);
+    if (!sourceColumns.length) throw new Error("表头范围里没有读到任何表头。");
+
+    const startRow = await askText(prompter, "数据开始行", String(headerInfo.startRow + 1));
+    const endRowDefault = sheet.rowCount ? String(sheet.rowCount) : "";
+    const endRow = await askText(prompter, "数据结束行", endRowDefault);
+    if (!endRow) throw new Error("数据结束行不能为空。");
+    const startCol = sourceColumns[0].col;
+    const endCol = sourceColumns[sourceColumns.length - 1].col;
+    args.range = `${startCol}${startRow}:${endCol}${endRow}`;
+
+    args["attachment-col"] = await askChoice(prompter, "选择源附件列", sourceColumns.map((item) => ({
+      label: item.label,
+      value: item.col,
+    })));
+
+    const tablePayload = runLark([
+      "base",
+      "+table-list",
+      "--as",
+      args.identity,
+      "--base-token",
+      args["base-token"],
+      "--limit",
+      "100",
+    ]);
+    const tables = extractTables(tablePayload);
+    const urlTableId = extractQueryParam(args["base-url"], "table");
+    const defaultTableIndex = Math.max(0, tables.findIndex((table) => table.id === urlTableId));
+    const table = await askChoice(prompter, "选择目标 Base 数据表", tables.map((item) => ({
+      label: item.name,
+      detail: item.id,
+      value: item,
+    })), { defaultIndex: defaultTableIndex });
+    args["table-id"] = table.id;
+
+    const fieldPayload = runLark([
+      "base",
+      "+field-list",
+      "--as",
+      args.identity,
+      "--base-token",
+      args["base-token"],
+      "--table-id",
+      args["table-id"],
+      "--limit",
+      "200",
+    ]);
+    const fields = extractFields(fieldPayload);
+    const attachmentFields = fields.filter((field) => String(field.type).toLowerCase().includes("attachment"));
+    const attachmentChoices = (attachmentFields.length ? attachmentFields : fields).map((field) => ({
+      label: field.name,
+      detail: field.type || field.id,
+      value: field.name,
+    }));
+    args["base-attachment-field"] = await askChoice(prompter, "选择目标附件字段", attachmentChoices);
+
+    const normalSourceColumns = sourceColumns.filter((item) => item.col !== args["attachment-col"]);
+    const writableFields = fields.filter((field) => !String(field.type).toLowerCase().includes("attachment"));
+    const fieldMap = {};
+    console.log("\n字段映射：每个源列选择一个 Base 字段；直接回车跳过。");
+    for (const source of normalSourceColumns) {
+      const autoIndex = writableFields.findIndex((field) => field.name === source.header);
+      const choices = [
+        { label: "跳过", value: "" },
+        ...writableFields.map((field) => ({
+          label: field.name,
+          detail: field.type || field.id,
+          value: field.name,
+        })),
+      ];
+      const selected = await askChoice(prompter, `源列 ${source.label}`, choices, {
+        defaultIndex: autoIndex >= 0 ? autoIndex + 1 : 0,
+      });
+      if (selected) fieldMap[source.col] = selected;
+    }
+    args["field-map"] = JSON.stringify(fieldMap);
+
+    const textLikeFields = writableFields.filter((field) => {
+      const type = String(field.type).toLowerCase();
+      return !type || type.includes("text") || type.includes("auto_number");
+    });
+    const titleChoices = [
+      { label: "不使用标题字段", value: "" },
+      ...textLikeFields.map((field) => ({ label: field.name, detail: field.type || field.id, value: field.name })),
+    ];
+    args["title-field"] = await askChoice(prompter, "选择兜底标题字段", titleChoices);
+
+    if (!Object.keys(fieldMap).length && !args["title-field"]) {
+      throw new Error("至少需要映射一个普通字段，或选择一个兜底标题字段来创建 Base 记录。");
+    }
+
+    args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实迁移吗？默认只预览", false));
+    return args;
+  } finally {
+    prompter.close();
+  }
+}
+
+async function reverseInteractiveSetup(args) {
+  const prompter = createPrompter();
+  try {
+    if (!args["base-url"] && !args["base-token"]) {
+      args["base-url"] = await askText(prompter, "源 Base URL");
+    }
+    if (!args["sheet-url"] && !args["spreadsheet-token"]) {
+      args["sheet-url"] = await askText(prompter, "目标 Sheet URL");
+    }
+    args["base-token"] ||= extractTokenFromUrl(args["base-url"], "base");
+    args["spreadsheet-token"] ||= extractTokenFromUrl(args["sheet-url"], "sheet");
+    if (!args["base-token"]) throw new Error("无法从 Base URL 解析 base token，请改用 --base-token。");
+
+    const tablePayload = runLark([
+      "base",
+      "+table-list",
+      "--as",
+      args.identity,
+      "--base-token",
+      args["base-token"],
+      "--limit",
+      "100",
+    ]);
+    const tables = extractTables(tablePayload);
+    const urlTableId = extractQueryParam(args["base-url"], "table");
+    const defaultTableIndex = Math.max(0, tables.findIndex((table) => table.id === urlTableId));
+    const table = await askChoice(prompter, "选择源 Base 数据表", tables.map((item) => ({
+      label: item.name,
+      detail: item.id,
+      value: item,
+    })), { defaultIndex: defaultTableIndex });
+    args["table-id"] = table.id;
+
+    const fieldPayload = runLark([
+      "base",
+      "+field-list",
+      "--as",
+      args.identity,
+      "--base-token",
+      args["base-token"],
+      "--table-id",
+      args["table-id"],
+      "--limit",
+      "200",
+    ]);
+    const fields = extractFields(fieldPayload);
+    const attachmentFields = fields.filter((field) => String(field.type).toLowerCase().includes("attachment"));
+    args["base-attachment-field"] = await askChoice(prompter, "选择源附件字段", attachmentFields.map((field) => ({
+      label: field.name,
+      detail: field.type || field.id,
+      value: field.name,
+    })));
+
+    const sheetInfo = runLark([
+      "sheets",
+      "+info",
+      "--as",
+      args.identity,
+      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ]);
+    const sheets = extractSheets(sheetInfo);
+    const urlSheetId = extractQueryParam(args["sheet-url"], "sheet");
+    const defaultSheetIndex = Math.max(0, sheets.findIndex((sheet) => sheet.id === urlSheetId));
+    const sheet = await askChoice(prompter, "选择目标工作表", sheets.map((item) => ({
+      label: item.title,
+      detail: item.id,
+      value: item,
+    })), { defaultIndex: defaultSheetIndex });
+    args["sheet-id"] = sheet.id;
+
+    const headerRange = await askText(prompter, "目标表头范围", args["header-range"] || "A1:Z1");
+    const headerValues = findValues(runLark([
+      "sheets",
+      "+read",
+      "--as",
+      args.identity,
+      "--sheet-id",
+      args["sheet-id"],
+      "--range",
+      headerRange,
+      "--value-render-option",
+      "FormattedValue",
+      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ]))[0] || [];
+    const headerInfo = parseRange(headerRange);
+    const sheetColumns = headerValues.map((value, index) => ({
+      col: sourceColumnLetter(index, headerInfo),
+      label: `${sourceColumnLetter(index, headerInfo)}: ${String(value || "(空表头)")}`,
+      header: String(value || "").trim(),
+    })).filter((item) => item.header);
+    if (!sheetColumns.length) throw new Error("目标表头范围里没有读到任何表头。");
+
+    args["sheet-start-row"] = await askText(prompter, "目标数据开始行", args["sheet-start-row"] || "2");
+    args["sheet-attachment-col"] = await askChoice(prompter, "选择目标附件清单列", sheetColumns.map((item) => ({
+      label: item.label,
+      value: item.col,
+    })));
+
+    const normalFields = fields.filter((field) => field.name !== args["base-attachment-field"]);
+    const fieldMap = {};
+    console.log("\n字段映射：每个 Base 字段选择一个 Sheet 列；直接回车跳过。");
+    for (const field of normalFields) {
+      const autoIndex = sheetColumns.findIndex((column) => column.header === field.name);
+      const choices = [
+        { label: "跳过", value: "" },
+        ...sheetColumns.map((column) => ({ label: column.label, value: column.col })),
+      ];
+      const selected = await askChoice(prompter, `Base 字段 ${field.name}`, choices, {
+        defaultIndex: autoIndex >= 0 ? autoIndex + 1 : 0,
+      });
+      if (selected) fieldMap[field.name] = selected;
+    }
+    args["field-map"] = JSON.stringify(fieldMap);
+
+    args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实反向迁移吗？默认只预览", false));
+    return args;
+  } finally {
+    prompter.close();
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    process.stdout.write(usage());
+    return;
+  }
+  args.identity ||= "user";
+  args.direction ||= "sheet-to-base";
+  if (args.direction === "reverse") args.direction = "base-to-sheet";
+  if (args.direction === "base-to-sheet") {
+    const wantsReverseInteractive = !args["table-id"] || !args["base-attachment-field"] || !args["sheet-id"] || !args["sheet-attachment-col"];
+    if (wantsReverseInteractive) {
+      await reverseInteractiveSetup(args);
+    }
+    required(args, ["base-token", "table-id", "base-attachment-field", "sheet-id", "sheet-attachment-col"]);
+    if (!args["sheet-url"] && !args["spreadsheet-token"]) {
+      throw new Error("Missing --sheet-url or --spreadsheet-token");
+    }
+    args["sheet-start-row"] ||= "2";
+    const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
+    const fields = [args["base-attachment-field"], ...Object.keys(fieldMap)];
+    const baseRows = listBaseRows(args, fields);
+    const rows = buildReverseRows(baseRows, args);
+    const actionable = rows.filter((row) => row.attachments.length > 0);
+    console.log(`Read ${rows.length} Base records; ${actionable.length} records contain attachments.`);
+    if (args["dry-run"]) {
+      console.log(JSON.stringify(actionable.map((row) => ({
+        record_id: row.recordId,
+        sheet_row: row.sheetRow,
+        sheet_cells: row.sheetCells,
+        attachments: row.attachments,
+      })), null, 2));
+      return;
+    }
+    migrateReverseRows(rows, args);
+    console.log(`Done. Exported attachments for ${actionable.length} Base records.`);
+    return;
+  }
+
+  const wantsInteractive = !args["sheet-id"] || !args.range || !args["attachment-col"] || !args["table-id"] || !args["base-attachment-field"];
+  if (wantsInteractive) {
+    await interactiveSetup(args);
+  }
+  required(args, ["sheet-id", "range", "attachment-col", "base-token", "table-id", "base-attachment-field"]);
+  if (!args["sheet-url"] && !args["spreadsheet-token"]) {
+    throw new Error("Missing --sheet-url or --spreadsheet-token");
+  }
+
+  const rangeInfo = parseRange(args.range);
+  const readArgs = [
+    "sheets",
+    "+read",
+    "--as",
+    args.identity,
+    "--sheet-id",
+    args["sheet-id"],
+    "--range",
+    args.range,
+    "--value-render-option",
+    "UnformattedValue",
+  ];
+  if (args["sheet-url"]) readArgs.push("--url", args["sheet-url"]);
+  else readArgs.push("--spreadsheet-token", args["spreadsheet-token"]);
+
+  const sheetOutput = runLark(readArgs);
+  const values = findValues(sheetOutput);
+  const rows = buildRows(values, args, rangeInfo);
+  const actionable = rows.filter((row) => row.attachments.length > 0);
+
+  console.log(`Read ${rows.length} rows; ${actionable.length} rows contain attachments.`);
+  if (args["dry-run"]) {
+    console.log(JSON.stringify(actionable.map((row) => ({
+      row: row.rowNumber,
+      record_id: row.recordId || null,
+      fields: row.cells,
+      attachments: row.attachments,
+    })), null, 2));
+    return;
+  }
+
+  migrateRows(rows, args);
+  console.log(`Done. Uploaded attachments for ${actionable.length} rows.`);
+}
+
+try {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}

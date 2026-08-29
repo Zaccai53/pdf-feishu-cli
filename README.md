@@ -1,0 +1,230 @@
+# pdf-feishu-cli
+
+基于 [lark-cli](https://github.com/larksuite/cli) 的飞书发票附件迁移工具。它通过交互式向导，在飞书电子表格（Sheets）和飞书多维表格（Base）之间迁移发票信息与 PDF 附件。
+
+## 功能
+
+- Sheet → Base：读取电子表格单元格中的一个或多个附件，为每一行创建或复用一条 Base 记录，并将附件依次上传到同一条记录。
+- Base → Sheet：读取 Base 附件字段，将附件下载到本地，并把附件文件名清单及普通字段写入 Sheet。
+- 交互式选择工作表、数据表、附件列、附件字段和普通字段映射。
+- 支持 `dry-run` 预览，默认不直接写入。
+- 支持断点续传。中途失败后使用相同参数重新运行，可跳过已完成的记录和附件。
+- 单元格内多个附件会保持在同一条目标记录中。
+
+> [!IMPORTANT]
+> 飞书目前未通过开放接口提供“将 PDF 写为 Sheet 单元格原生附件”的能力。因此 Base → Sheet 模式会把 PDF 下载到本地，并在 Sheet 中写入附件文件名清单，不会生成 Sheet 原生附件控件。
+
+## 环境要求
+
+- Node.js 18 或更高版本
+- lark-cli 1.0.32 或更高版本
+- 可访问源 Sheet 和目标 Base 的飞书账号
+- macOS、Linux 或 Windows（命令示例使用 macOS/Linux Shell）
+
+## 安装
+
+### 1. 安装 lark-cli
+
+```bash
+npm install -g @larksuite/cli
+```
+
+### 2. 初始化并授权
+
+```bash
+lark-cli config init --new
+lark-cli auth login --domain sheets,docs,drive,base
+```
+
+按照终端提示在浏览器中完成飞书授权。迁移个人云空间中的文件时建议使用用户身份，工具默认传递 `--as user`。
+
+### 3. 下载本工具
+
+```bash
+git clone https://github.com/Zaccai53/pdf-feishu-cli.git
+cd pdf-feishu-cli
+npm install
+```
+
+本项目没有第三方运行时依赖，`npm install` 主要用于建立标准的 Node.js 项目环境。
+
+## 快速开始：Sheet → Base
+
+只需要提供两个 URL：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \
+  --base-url "https://example.feishu.cn/base/basxxxx"
+```
+
+向导会依次询问：
+
+1. 源工作表
+2. 表头范围、数据开始行和结束行
+3. 源附件列
+4. 目标 Base 数据表
+5. 目标附件字段
+6. 普通字段映射
+7. 是否执行真实迁移
+
+选择附件列时可以输入编号或列字母，例如 `11` 或 `K`。
+
+默认选择“不执行真实迁移”时，工具只输出预览，不会创建记录或上传附件。确认预览正确后，再次运行并在最后确认执行。
+
+## 完整参数模式
+
+适合固定配置或自动化运行：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \
+  --sheet-id "sheetId" \
+  --range "A2:K100" \
+  --attachment-col "K" \
+  --base-token "baseToken" \
+  --table-id "tblxxxx" \
+  --base-attachment-field "发票文件" \
+  --title-field "标题" \
+  --field-map '{"A":"项目类型","B":"项目","I":"发票金额"}' \
+  --dry-run
+```
+
+去掉 `--dry-run` 后才会执行真实迁移。
+
+### 迁移到已有 Base 记录
+
+如果源 Sheet 某一列保存了目标 Base 的 `record_id`，可跳过创建记录：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \
+  --sheet-id "sheetId" \
+  --range "A2:L100" \
+  --attachment-col "K" \
+  --record-id-col "L" \
+  --base-token "baseToken" \
+  --table-id "tblxxxx" \
+  --base-attachment-field "发票文件"
+```
+
+## 反向迁移：Base → Sheet
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --direction base-to-sheet \
+  --base-url "https://example.feishu.cn/base/basxxxx" \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx"
+```
+
+向导会让你选择源 Base 数据表、附件字段、目标工作表、目标附件清单列和普通字段映射。
+
+附件默认下载到 `./base-attachments-export/`，也可以用 `--download-dir` 指定其他目录：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --direction base-to-sheet \
+  --base-url "https://example.feishu.cn/base/basxxxx" \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \
+  --download-dir "./invoice-export"
+```
+
+## 断点续传
+
+真实迁移会自动把状态写入 `./.migration-state/`。状态文件记录 Sheet 行与 Base `record_id` 的对应关系、已成功上传或下载的附件 token，以及已完成写入的目标单元格。
+
+中途失败后，用完全相同的参数重新运行即可继续。工具会复用已创建的记录，并跳过已完成的附件。
+
+也可以显式指定状态文件：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \
+  --base-url "https://example.feishu.cn/base/basxxxx" \
+  --state-file "./migration-state.json"
+```
+
+> [!WARNING]
+> 更换数据范围、工作表、目标数据表或字段后，不要复用旧状态文件。旧版本工具在加入断点功能之前创建的记录也不会自动出现在新状态文件中。
+
+## 参数参考
+
+| 参数 | 说明 |
+| --- | --- |
+| `--direction` | `sheet-to-base`（默认）或 `base-to-sheet` |
+| `--sheet-url` | Sheet URL |
+| `--spreadsheet-token` | Sheet token，可替代 `--sheet-url` |
+| `--base-url` | Base URL |
+| `--base-token` | Base token，可替代 `--base-url` |
+| `--sheet-id` | 工作表 ID |
+| `--table-id` | Base 数据表 ID 或名称 |
+| `--range` | 正向迁移数据范围，如 `A2:K100` |
+| `--header-range` | 交互模式表头范围，默认 `A1:Z1` |
+| `--attachment-col` | 正向迁移源附件列 |
+| `--base-attachment-field` | Base 附件字段 ID 或名称 |
+| `--field-map` | JSON 字段映射；正向为 Sheet 列到 Base 字段，反向为 Base 字段到 Sheet 列 |
+| `--title-field` | 创建 Base 记录时使用的兜底标题字段 |
+| `--title-template` | 标题模板，默认 `发票 {{row}}` |
+| `--record-id-col` | 保存 Base `record_id` 的 Sheet 列 |
+| `--sheet-start-row` | 反向迁移目标起始行，默认 `2` |
+| `--sheet-attachment-col` | 反向迁移附件文件名清单列 |
+| `--base-view-id` | 反向迁移可选 Base 视图 ID 或名称 |
+| `--download-dir` | 反向迁移附件下载目录 |
+| `--state-file` | 自定义断点文件 |
+| `--temp-dir` | 正向迁移临时下载目录 |
+| `--identity` | `user` 或 `bot`，默认 `user` |
+| `--dry-run` | 只读取并预览，不执行写入 |
+| `--yes` | 交互模式跳过最后的执行确认 |
+
+查看内置帮助：
+
+```bash
+node src/migrate-invoice-attachments.js --help
+```
+
+## 常见问题
+
+### 下载提示 `unsafe output path`
+
+请升级到最新版本。本工具会在下载目录中执行 lark-cli，并向其传递相对路径，以符合 lark-cli 的安全限制。
+
+### 下载返回 HTTP 404
+
+通常是旧版本把附件文件名误识别为 token。当前版本只读取附件对象中的 `fileToken` / `file_token`。升级后重新执行即可。
+
+### 一个单元格有多个附件
+
+工具会提取该单元格里的全部附件，并依次上传到同一条 Base 记录。日志会显示 `attachment 1/3`、`attachment 2/3` 等进度。
+
+### 重跑会不会重复迁移
+
+使用当前版本并保留 `.migration-state/` 时不会。工具会跳过已经成功处理的记录和附件。删除状态文件意味着从头开始。
+
+### Base → Sheet 为什么不是原生附件
+
+飞书开放接口目前不支持把 PDF 写为 Sheet 单元格原生附件。反向模式会保存 PDF 到本地，并把附件文件名清单写入 Sheet。
+
+### 权限不足
+
+重新授权所需域：
+
+```bash
+lark-cli auth login --domain sheets,docs,drive,base
+```
+
+## 安全说明
+
+- 不要提交 `.migration-state/`，其中可能包含记录 ID 和文件名。
+- 不要提交导出的发票附件；发票通常包含敏感财务信息。
+- 先使用 `dry-run` 确认数据范围和字段映射。
+- 正向迁移会创建 Base 记录并上传附件，反向迁移会写入 Sheet 单元格。
+
+## 开发
+
+```bash
+npm run check
+```
+
+## License
+
+[MIT](LICENSE)

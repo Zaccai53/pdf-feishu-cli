@@ -1,0 +1,24 @@
+{
+  "name": "pdf-feishu-cli",
+  "version": "0.1.0",
+  "description": "Migrate invoice attachments between Feishu Sheets and Base with lark-cli",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zaccai53/pdf-feishu-cli.git"
+  },
+  "homepage": "https://github.com/Zaccai53/pdf-feishu-cli#readme",
+  "bugs": {
+    "url": "https://github.com/Zaccai53/pdf-feishu-cli/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "type": "commonjs",
+  "bin": {
+    "feishu-invoice-migrate": "./src/migrate-invoice-attachments.js"
+  },
+  "scripts": {
+    "check": "node --check src/migrate-invoice-attachments.js"
+  }
+}

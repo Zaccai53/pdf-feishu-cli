@@ -1,0 +1,13 @@
+node_modules/
+.DS_Store
+.migration-state/
+base-attachments-export/
+invoice-export/
+*.log
+*.pdf
+*.xlsx
+*.xls
+*.csv
+*.base
+my-migration-state.json
+migration-state.json
