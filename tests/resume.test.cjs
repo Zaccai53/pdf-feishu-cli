@@ -53,12 +53,23 @@ else if(args[0]==='sheets'&&args[1]==='+cells-get'){
  console.log(JSON.stringify({ok:true,data:{has_more:false,ranges:[{range,actual_range:range,row_indices:Array.from({length:cells.length},(_,i)=>first+i),col_indices:columns,cells}]}}));
 }
 
-else if(args[0]==='docs'&&args[1]==='+media-download'){
- const mode=data.downloadModes?.[option('--token')]||data.downloadMode;
+else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args[1]==='+record-download-attachment')){
+ const native=args[1]==='+record-download-attachment',token=option(native?'--file-token':'--token');
+ if(!native&&data.direction==='base-to-sheet'){console.error('Base attachment requires record context and Base download command');process.exit(2);}
+ if(native){
+  if(data.direction!=='base-to-sheet'){console.error('Sheet attachments must retain the docs download route');process.exit(2);}
+  if(option('--base-token')!==(data.expectedBaseToken||'base-fixture')||option('--table-id')!==(data.expectedTableId||'table-fixture')){console.error('wrong Base download scope');process.exit(2);}
+  const record=data.records.find(record=>record.record_id===option('--record-id'));
+  if(args.filter(arg=>arg==='--file-token').length!==1||args.includes('--token')||!record||!Object.values(record.fields).some(value=>Array.isArray(value)&&value.some(item=>item.file_token===token))){console.error('Base download must filter one attachment in its owning record');process.exit(2);}
+  if(!option('--output').startsWith('./')||path.isAbsolute(option('--output'))||!args.includes('--overwrite')){console.error('expected relative temporary file output');process.exit(2);}
+  if(data.unavailableTokens?.includes(token)){console.error('synthetic token missing in Base attachment metadata');process.exit(2);}
+ }
+ const mode=data.downloadModes?.[token]||data.downloadMode;
+ if(mode==='denied'){console.error('synthetic Base attachment permission denied');process.exit(2);}
  if(mode==='missing'){console.log('{}');process.exit(0);}
- fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
+ fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+token+'\\n%%EOF\\n');
  if(mode==='fail'){console.error('synthetic download failure');process.exit(2);}
- console.log('{}');
+ console.log(JSON.stringify(native?{ok:true,data:{downloaded:[{record_id:option('--record-id'),file_token:token,saved_path:path.resolve(option('--output'))}]}}:{}));
 }else if(args[0]==='base'&&args[1]==='+record-batch-create'){
  const body=JSON.parse(option('--json'));
  // Canonical base/v3 batch-create contract: each entry is a field map.
@@ -105,6 +116,7 @@ require('node:readline').createInterface=()=>({question(prompt,callback){
 process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted answers');process.exitCode=91;}});
 `);
   const data = {
+    direction,
     records: ['A', 'B'].map(id => ({ record_id: `rec-${id}`, fields: {
       Title: `Invoice ${id}`, Files: [{ file_token: `token-${id}`, name: `${id}.pdf` }],
     } })),
@@ -148,7 +160,7 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
 
 function succeeds(result) { assert.equal(result.status, 0, result.stderr || result.error?.message); }
 function refuses(result) { assert.notEqual(result.status, 0, result.stdout); }
-const mutations = calls => calls.filter(c => ['+cells-set', '+record-batch-create', '+record-upload-attachment', '+media-download'].includes(c.args[1]));
+const mutations = calls => calls.filter(c => ['+cells-set', '+record-batch-create', '+record-upload-attachment', '+media-download', '+record-download-attachment'].includes(c.args[1]));
 
 test('deleted downloaded invoice is recovered on an identical rerun', t => {
   const f = fixture(t); succeeds(f.run());
@@ -156,7 +168,7 @@ test('deleted downloaded invoice is recovered on an identical rerun', t => {
   fs.unlinkSync(file); const before = f.calls().length;
   succeeds(f.run());
   assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
-  assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+media-download').length, 1);
+  assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+record-download-attachment').length, 1);
 });
 
 test('source reordering after partial export stops before overwriting existing target cells', t => {
@@ -193,7 +205,7 @@ test('same-size corruption and empty downloads are detected and recovered', t =>
   for (const contents of [pdf('token-X'), '']) {
     fs.writeFileSync(file, contents); const before = f.calls().length;
     succeeds(f.run()); assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
-    assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+media-download').length, 1);
+    assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+record-download-attachment').length, 1);
   }
 });
 
@@ -835,7 +847,7 @@ for(const mode of ['wrong value','retained old value','truncated readback'])test
   f.update();const result=f.run();refuses(result);assert.match(result.stderr,/readback|incomplete/i);
   const state=f.state().records['rec-A'];assert(!state.writtenCells.A);assert(!state.complete);
   delete f.data.readbackWrong;delete f.data.writeNoop;delete f.data.readbackOutput;f.update();succeeds(f.run());
-  assert(f.state().records['rec-A'].complete);assert.equal(f.calls().filter(c=>c.args[1]==='+media-download').length,1);
+  assert(f.state().records['rec-A'].complete);assert.equal(f.calls().filter(c=>c.args[1]==='+record-download-attachment').length,1);
 });
 
 for(const direction of ['sheet-to-base','base-to-sheet'])test(`current Sheets ${direction} wizard retains clipped header column letters`,t=>{
@@ -856,4 +868,76 @@ test('current Sheets ignores note and validation metadata when finding attachmen
   const f=fixture(t,'sheet-to-base');f.data.typedCells=true;
   f.data.values=[[{value:'Invoice A'},{value:null,note:'notAFileTokenButALongComment',data_validation:{range:'notAFileTokenButALongRange'}}]];f.update();
   const preview=currentPreview(f.run(['--dry-run']));assert.deepEqual(preview,[]);assert.deepEqual(mutations(f.calls()),[]);
+});
+
+const baseDownloads=f=>f.calls().filter(call=>call.args[1]==='+record-download-attachment');
+const callOption=(call,name)=>call.args[call.args.indexOf(name)+1];
+for(const identity of ['user','bot'])test(`Base download keeps source scope, single token and ${identity} identity`,t=>{
+  const f=fixture(t);f.data.records=f.data.records.slice(0,1);
+  f.data.expectedBaseToken='bas-synthetic-scope';f.data.expectedTableId='财务发票 2026';f.update();
+  const directory=path.join(f.root,'报销 导出');
+  succeeds(f.run(['--base-token',f.data.expectedBaseToken,'--table-id',f.data.expectedTableId,'--identity',identity,'--download-dir',directory]));
+  const [call]=baseDownloads(f);assert(call);assert.equal(baseDownloads(f).length,1);
+  assert.equal(call.args[0],'base');assert.equal(callOption(call,'--base-token'),f.data.expectedBaseToken);
+  assert.equal(callOption(call,'--table-id'),f.data.expectedTableId);assert.equal(callOption(call,'--record-id'),'rec-A');
+  assert.equal(callOption(call,'--file-token'),'token-A');assert.equal(callOption(call,'--as'),identity);
+  assert.equal(call.args.filter(x=>x==='--file-token').length,1);assert(!call.args.includes('--token'));
+  assert.equal(fs.realpathSync(call.cwd),fs.realpathSync(path.join(directory,'rec-A')));assert.match(callOption(call,'--output'),/^\.\/\.1-A\.pdf\.partial-/);
+  assert.equal(fs.readFileSync(f.state().records['rec-A'].downloadedTokens['token-A'].path,'utf8'),pdf('token-A'));
+  assert(!f.calls().some(call=>call.args[1]==='+media-download'));
+});
+
+test('Base download filters the selected field and binds shared tokens to each owning record',t=>{
+  const f=fixture(t);const name='财务 汇总 #1.pdf';
+  f.data.records[0].fields.Files=[{file_token:'token-A',name},{file_token:'token-B',name}];
+  f.data.records[0].fields.OtherFiles=[{file_token:'token-unselected',name:'other.pdf'}];
+  f.data.records[1].fields.Files=[{file_token:'token-A',name}];f.update();succeeds(f.run());
+  assert.deepEqual(baseDownloads(f).map(c=>[callOption(c,'--record-id'),callOption(c,'--file-token')]),[
+    ['rec-A','token-A'],['rec-A','token-B'],['rec-B','token-A'],
+  ]);
+  for(const [record,token,index] of [['rec-A','token-A',1],['rec-A','token-B',2],['rec-B','token-A',1]]){
+    const file=f.state().records[record].downloadedTokens[token].path;
+    assert.equal(path.basename(file),`${index}-${name}`);assert.equal(fs.readFileSync(file,'utf8'),pdf(token));
+  }
+  const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+test('Base download failure resumes only unfinished attachments and preserves completed cells',t=>{
+  const f=fixture(t);f.data.downloadModes={'token-B':'fail'};f.update();const failed=f.run();refuses(failed);
+  assert.match(failed.stderr,/synthetic download failure/);const completed=f.state().records['rec-A'];assert(completed.complete);
+  assert(!f.state().records['rec-B']?.downloadedTokens['token-B']);
+  const directory=path.join(f.root,'downloads','rec-B');assert(!fs.readdirSync(directory).some(name=>name.includes('.partial-')));
+  assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:'A.pdf'});
+  delete f.data.downloadModes;f.update();const before=f.calls().length;succeeds(f.run());
+  assert.deepEqual(f.state().records['rec-A'],completed);
+  assert.deepEqual(baseDownloads(f).map(c=>callOption(c,'--file-token')),['token-A','token-B','token-B']);
+  assert(!f.calls().slice(before).some(c=>c.args[1]==='+cells-set'&&['A2','B2'].includes(callOption(c,'--range'))));
+  assert(f.state().records['rec-B'].complete);
+});
+
+for(const scenario of ['permission denied','missing attachment metadata'])test(`Base download stops on ${scenario} without a generic fallback`,t=>{
+  const f=fixture(t);if(scenario==='permission denied')f.data.downloadMode='denied';else f.data.unavailableTokens=['token-A'];f.update();
+  const result=f.run();refuses(result);assert.match(result.stderr,scenario==='permission denied'?/permission denied/:/missing in Base attachment metadata/);
+  assert.equal(baseDownloads(f).length,1);assert.equal(callOption(baseDownloads(f)[0],'--as'),'user');
+  assert(!f.calls().some(c=>c.args[1]==='+media-download'||c.args[1]==='+cells-set'));
+  assert(!f.state().records?.['rec-A']?.complete);assert(!f.state().records?.['rec-A']?.downloadedTokens['token-A']);
+  assert.deepEqual(fs.readdirSync(path.join(f.root,'downloads','rec-A')),[]);
+});
+
+test('Base download change keeps forward Sheet attachments on the docs route',t=>{
+  const f=fixture(t,'sheet-to-base');succeeds(f.run());assert.equal(baseDownloads(f).length,0);
+  const [download]=f.calls().filter(c=>c.args[1]==='+media-download');assert(download);
+  assert.equal(callOption(download,'--token'),'token-A');assert(!download.args.includes('--record-id'));
+  assert.equal(uploadCalls(f)[0].file.content,pdf('token-A'));
+});
+
+test('Base download dry run shows the plan without downloading attachments',t=>{
+  const f=fixture(t);const preview=currentPreview(f.run(['--dry-run']));assert.equal(preview.length,2);
+  assert.deepEqual(preview[0].attachments,[{token:'token-A',name:'A.pdf'}]);assert.deepEqual(mutations(f.calls()),[]);
+  assert(!fs.existsSync(path.join(f.root,'downloads')));assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('Base download leaves ordinary records with no attachments exportable',t=>{
+  const f=fixture(t);f.data.records.forEach(record=>{record.fields.Files=[]});f.update();succeeds(f.run());
+  assert.equal(baseDownloads(f).length,0);assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:'',A3:'Invoice B',B3:''});
 });

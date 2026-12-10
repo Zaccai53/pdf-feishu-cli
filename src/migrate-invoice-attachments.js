@@ -876,11 +876,17 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       let receipt;
       try {
         runLark([
-          "docs",
-          "+media-download",
+          "base",
+          "+record-download-attachment",
           "--as",
           args.identity,
-          "--token",
+          "--base-token",
+          args["base-token"],
+          "--table-id",
+          args["table-id"],
+          "--record-id",
+          row.recordId,
+          "--file-token",
           attachment.token,
           "--output",
           `./${temporary}`,

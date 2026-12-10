@@ -244,6 +244,14 @@ node src/migrate-invoice-attachments.js --help
 
 上述接口检查基于官方源码、合成数据的实际 CLI `--dry-run` 及严格本地接口替身；未用真实业务表格执行写入，不代表验证了任意租户的权限、附件下载授权或服务端一致性时序。
 
+### Base 附件下载（0.1.12）
+
+反向模式使用 `base +record-download-attachment`，传入源 Base、Table、记录 ID 及单个 `--file-token`。该命令先读取记录附件元数据，再携带其中的 `extra_info` 下载文件；不能只凭通用下载命令的附件 token 假定 Base 下载授权完整。依据为[官方 Base 下载实现](https://github.com/larksuite/cli/blob/8c3fe096675f7acf8faa8638be10e6527e9ab2e8/shortcuts/base/record_upload_attachment.go#L332)。正向 Sheet 附件仍使用 `docs +media-download`。
+
+每个附件仍先下载到该记录目录中的独立临时文件，下载结果非空并生成内容摘要后再替换目标并写检查点。只请求选定附件字段内的当前 token，不批量下载记录的其他附件。Base 元数据、权限或下载失败时停止，保留已有文件及进度；不自动切换身份或回退通用下载。
+
+现有有效附件回执仍可跳过下载，损坏或缺失的本地文件通过同一记录的专用下载恢复。参数及源计划变化继续受原检查点约束。此项以官方源码、真实 CLI 合成 `--dry-run` 和严格替身验证，没有用真实业务附件验证租户权限。
+
 ### Base → Sheet 为什么不是原生附件
 
 本工具的反向模式保存 PDF 到本地，并把附件文件名清单写入 Sheet；尚未实现 Sheets 原生附件上传。
