@@ -284,30 +284,69 @@ function validateReverseMapping(args) {
   return normalized;
 }
 
-function findValues(payload) {
-  const candidates = [];
-  function visit(value, key = "") {
-    if (!value) return;
-    if (Array.isArray(value)) {
-      if (
-        value.length > 0 &&
-        value.every((row) => Array.isArray(row)) &&
-        (key === "values" || key === "valueRange" || candidates.length === 0)
-      ) {
-        candidates.push(value);
-      }
-      value.forEach((item) => visit(item));
-      return;
-    }
-    if (typeof value === "object") {
-      Object.entries(value).forEach(([k, v]) => visit(v, k));
-    }
+function sheetCellValue(cell) {
+  if (cell.value != null) return cell.value;
+  if (Array.isArray(cell.rich_text)) return cell.rich_text.map(part => part.text || "").join("");
+  return null;
+}
+
+function incompleteSheetRead(value) {
+  if (!value || typeof value !== "object") return false;
+  if (["has_more", "truncated", "is_truncated"].some(key => value[key] === true) || value.complete === false) return true;
+  return ["data", "ranges", "sheets"].some(key => Array.isArray(value[key])
+    ? value[key].some(incompleteSheetRead) : incompleteSheetRead(value[key]));
+}
+
+// Only accept the current, coordinate-bearing cells-get contract. Guessing a
+// 2D array somewhere in the response can treat metadata as data or move rows.
+function findValues(payload, requested, { allowClipped = false } = {}) {
+  const bad = detail => { throw new Error(`Malformed or incomplete Sheets coordinates: ${detail}. Narrow the range and retry.`); };
+  if (incompleteSheetRead(payload)) throw new Error("Incomplete Sheets read (truncated result). Narrow --range or --header-range before retrying.");
+  const data = payload?.data;
+  if (payload?.ok === false || !Array.isArray(data?.ranges) || data.ranges.length !== 1) bad("expected one data.ranges entry");
+  const area = data.ranges[0];
+  if (!area || typeof area.actual_range !== "string") bad("missing actual_range");
+  let actual;
+  try { actual = parseRange(area.actual_range); } catch { bad("invalid actual_range"); }
+  if (actual.startRow < requested.startRow || actual.endRow > requested.endRow || actual.startCol < requested.startCol || actual.endCol > requested.endCol) bad("actual_range is outside the request");
+  if (!allowClipped && Object.keys(requested).some(key => actual[key] !== requested[key])) bad("actual_range does not cover the request");
+  const { row_indices: rows, col_indices: columns, cells } = area;
+  if (!Array.isArray(rows) || !Array.isArray(columns) || !Array.isArray(cells)
+    || rows.length !== actual.endRow - actual.startRow + 1 || cells.length !== rows.length
+    || columns.length !== actual.endCol - actual.startCol + 1) bad("missing rows or columns");
+  if (new Set(rows).size !== rows.length || rows.some(row => !Number.isSafeInteger(row) || row < actual.startRow || row > actual.endRow)) bad("invalid or duplicate row coordinate");
+  const colNumbers = columns.map(column => {
+    if (typeof column !== "string" || !/^[A-Za-z]+$/.test(column)) bad("invalid column coordinate");
+    try { return colToNumber(column); } catch { bad("invalid column coordinate"); }
+  });
+  if (new Set(colNumbers).size !== columns.length || colNumbers.some(col => col < actual.startCol || col > actual.endCol)) bad("invalid or duplicate column coordinate");
+  return cells.map((row, index) => {
+    if (!Array.isArray(row) || row.length !== columns.length) bad("ragged cells matrix");
+    const aligned = [];
+    row.forEach((cell, colIndex) => {
+      if (!cell || typeof cell !== "object" || Array.isArray(cell)) bad("expected cell objects");
+      aligned[colNumbers[colIndex] - requested.startCol] = cell;
+    });
+    // Fill clipped header columns explicitly so the displayed column stays true.
+    for (let col = 0; col <= actual.endCol - requested.startCol; col += 1) aligned[col] ||= {};
+    return { rowNumber: rows[index], cells: aligned };
+  }).sort((a, b) => a.rowNumber - b.rowNumber);
+}
+
+function readSheetRows(args, range, options) {
+  const rangeInfo = parseRange(range);
+  if (range.includes("!")) {
+    const qualifier = range.slice(0, range.lastIndexOf("!"));
+    if (qualifier !== args["sheet-id"]) throw new Error(`Sheet qualifier conflicts with --sheet-id: ${qualifier}`);
   }
-  visit(payload);
-  if (!candidates.length) {
-    throw new Error("Could not find a 2D values array in lark-cli sheets +read output");
-  }
-  return candidates[0];
+  const plainRange = `${numberToCol(rangeInfo.startCol)}${rangeInfo.startRow}`
+    + (rangeInfo.endCol === rangeInfo.startCol && rangeInfo.endRow === rangeInfo.startRow ? "" : `:${numberToCol(rangeInfo.endCol)}${rangeInfo.endRow}`);
+  const output = runLark([
+    "sheets", "+cells-get", "--as", args.identity, "--sheet-id", args["sheet-id"],
+    "--range", plainRange, "--include", "value", "--skip-hidden=false",
+    ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+  ]);
+  return findValues(output, rangeInfo, options);
 }
 
 function collectObjects(payload, predicate) {
@@ -367,8 +406,8 @@ function isWritableBaseField(field) {
 function extractAttachments(value) {
   const found = [];
   const seen = new Set();
-  const tokenKeys = new Set(["file_token", "fileToken", "token", "fileTokenId"]);
-  const nameKeys = new Set(["name", "file_name", "fileName", "title", "text"]);
+  const tokenKeys = new Set(["file_token", "fileToken", "token", "fileTokenId", "attachment_token"]);
+  const nameKeys = new Set(["name", "file_name", "fileName", "title", "text", "attachment_name"]);
 
   function add(token, name) {
     if (!token || seen.has(token)) return;
@@ -388,8 +427,8 @@ function extractAttachments(value) {
       return;
     }
     if (typeof node === "object") {
-      const token = node.file_token || node.fileToken || node.token || node.fileTokenId;
-      const name = node.name || node.file_name || node.fileName || node.title || node.text;
+      const token = node.file_token || node.fileToken || node.token || node.fileTokenId || node.attachment_token;
+      const name = node.attachment_name || node.name || node.file_name || node.fileName || node.title || node.text;
       if (token) {
         add(String(token), name ? String(name) : undefined);
         return;
@@ -424,12 +463,12 @@ function buildRows(values, args, rangeInfo, fieldMap) {
     throw new Error("Creating Base records requires --field-map and/or --title-field. Use --record-id-col for existing records.");
   }
 
-  return values.map((row, offset) => {
-    const rowNumber = rangeInfo.startRow + offset;
-    const attachments = extractAttachments(row[attachmentIndex]);
+  return values.map(({ cells: row, rowNumber }) => {
+    const attachmentCell = row[attachmentIndex];
+    const attachments = extractAttachments([attachmentCell.value, attachmentCell.rich_text]);
     const cells = Object.create(null);
     for (const [srcCol, baseField] of Object.entries(fieldMap)) {
-      cells[baseField] = normalizeCell(row[sourceIndex(srcCol, rangeInfo)]);
+      cells[baseField] = normalizeCell(sheetCellValue(row[sourceIndex(srcCol, rangeInfo)]));
     }
     if (createsRecords && titleField && cells[titleField] == null) {
       cells[titleField] = renderTemplate(args["title-template"] || "发票 {{row}}", rowNumber);
@@ -438,7 +477,7 @@ function buildRows(values, args, rangeInfo, fieldMap) {
       rowNumber,
       cells,
       attachments,
-      recordId: recordIdIndex == null ? null : String(row[recordIdIndex] || "").trim(),
+      recordId: recordIdIndex == null ? null : String(sheetCellValue(row[recordIdIndex]) || "").trim(),
     };
   });
 }
@@ -787,17 +826,20 @@ function buildReverseRows(baseRows, args, fieldMap) {
 function writeSheetCell(args, col, rowNumber, value) {
   runLark([
     "sheets",
-    "+write",
+    "+cells-set",
     "--as",
     args.identity,
     "--sheet-id",
     args["sheet-id"],
     "--range",
     `${col}${rowNumber}`,
-    "--values",
-    JSON.stringify([[value]]),
+    "--cells",
+    JSON.stringify([[{ value }]]),
     ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
   ], { allowEmpty: true });
+  const readback = readSheetRows(args, `${col}${rowNumber}`);
+  const actual = sheetCellValue(readback[0].cells[0]) ?? "";
+  if (actual !== value) throw new Error(`Sheet readback mismatch at ${col}${rowNumber}; this cell was not checkpointed. Review the target before retrying.`);
 }
 
 function migrateReverseRows(rows, args) {
@@ -893,7 +935,7 @@ async function interactiveSetup(args) {
 
     const sheetInfo = runLark([
       "sheets",
-      "+info",
+      "+workbook-info",
       "--as",
       args.identity,
       ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
@@ -909,19 +951,8 @@ async function interactiveSetup(args) {
     args["sheet-id"] = sheet.id;
 
     const headerRange = await askText(prompter, "表头范围", args["header-range"] || "A1:Z1");
-    const headerValues = findValues(runLark([
-      "sheets",
-      "+read",
-      "--as",
-      args.identity,
-      "--sheet-id",
-      args["sheet-id"],
-      "--range",
-      headerRange,
-      "--value-render-option",
-      "FormattedValue",
-      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
-    ]))[0] || [];
+    const headerRows = readSheetRows(args, headerRange, { allowClipped: true });
+    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(sheetCellValue) || [];
     const headerInfo = parseRange(headerRange);
     const sourceColumns = headerValues.map((value, index) => ({
       col: sourceColumnLetter(index, headerInfo),
@@ -1084,7 +1115,7 @@ async function reverseInteractiveSetup(args) {
 
     const sheetInfo = runLark([
       "sheets",
-      "+info",
+      "+workbook-info",
       "--as",
       args.identity,
       ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
@@ -1100,19 +1131,8 @@ async function reverseInteractiveSetup(args) {
     args["sheet-id"] = sheet.id;
 
     const headerRange = await askText(prompter, "目标表头范围", args["header-range"] || "A1:Z1");
-    const headerValues = findValues(runLark([
-      "sheets",
-      "+read",
-      "--as",
-      args.identity,
-      "--sheet-id",
-      args["sheet-id"],
-      "--range",
-      headerRange,
-      "--value-render-option",
-      "FormattedValue",
-      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
-    ]))[0] || [];
+    const headerRows = readSheetRows(args, headerRange, { allowClipped: true });
+    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(sheetCellValue) || [];
     const headerInfo = parseRange(headerRange);
     const sheetColumns = headerValues.map((value, index) => ({
       col: sourceColumnLetter(index, headerInfo),
@@ -1203,23 +1223,7 @@ async function main() {
 
   const rangeInfo = parseRange(args.range);
   const fieldMap = validateForwardMapping(args, rangeInfo);
-  const readArgs = [
-    "sheets",
-    "+read",
-    "--as",
-    args.identity,
-    "--sheet-id",
-    args["sheet-id"],
-    "--range",
-    args.range,
-    "--value-render-option",
-    "UnformattedValue",
-  ];
-  if (args["sheet-url"]) readArgs.push("--url", args["sheet-url"]);
-  else readArgs.push("--spreadsheet-token", args["spreadsheet-token"]);
-
-  const sheetOutput = runLark(readArgs);
-  const values = findValues(sheetOutput);
+  const values = readSheetRows(args, args.range);
   const rows = buildRows(values, args, rangeInfo, fieldMap);
   const actionable = rows.filter((row) => row.attachments.length > 0);
 

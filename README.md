@@ -17,7 +17,7 @@
 ## 环境要求
 
 - Node.js 18 或更高版本
-- lark-cli 1.0.32 或更高版本
+- lark-cli 1.0.97（本版已验证；需支持 `sheets +workbook-info` / `+cells-get` / `+cells-set`）
 - 可访问源 Sheet 和目标 Base 的飞书账号
 - macOS、Linux 或 Windows（命令示例使用 macOS/Linux Shell）
 
@@ -212,7 +212,7 @@ node src/migrate-invoice-attachments.js --help
 
 ### 下载返回 HTTP 404
 
-通常是旧版本把附件文件名误识别为 token。当前版本只读取附件对象中的 `fileToken` / `file_token`。升级后重新执行即可。
+通常是旧版本把附件文件名误识别为 token。当前版本读取附件对象中的 `fileToken` / `file_token`，以及新版 Sheets 富文本附件的 `attachment_token` / `attachment_name`，不从单元格批注或数据验证元数据寻找附件。升级后重新执行即可。
 
 ### 一个单元格有多个附件
 
@@ -232,9 +232,21 @@ node src/migrate-invoice-attachments.js --help
 
 独立的正向任务共用 `--temp-dir` 时，上传副本直接来自各自唯一的刚下载文件，避免把另一任务的同名缓存作为本次附件上传。共享缓存路径保留最后写入的版本；若需要分别保留本地文件，可为各任务指定不同目录。
 
+### 当前 Sheets CLI 接口（0.1.11）
+
+正向读取和两个交互向导使用 `+workbook-info` / `+cells-get`；反向写入使用 `+cells-set --cells` 二维单元格对象。旧 `+info` / `+read` / `+write` 及 `--value-render-option` 已不适用于已验证的 lark-cli 1.0.97。
+
+读取普通字段、记录 ID 和表头时提取单元格值或富文本显示文字，附件保留富文本 token 与文件名。按 `row_indices` / `col_indices` 对齐真实坐标；响应中的坐标重新排列不会把发票写到另一行。`--range` 可带与 `--sheet-id` 相同的 ID 前缀，传给 CLI 时移除前缀；两者冲突时停止。
+
+若响应含 `has_more` / `truncated` / `is_truncated` 或 `complete:false`，实际读取范围小于指定数据范围，或行列坐标不完整，正向迁移会在创建记录与下载前停止。此版不自动续读 Sheets 字符截断结果；请核对实际表格边界并缩小数据范围。已有非空检查点的范围或源计划发生变化时，仍须按前述恢复规则核对目标，不要直接删除检查点重跑。交互表头允许因表格实际边界裁剪，且保留真实列字母。
+
+每次反向写入单元格后，立即用同一身份回读，值及类型一致才写入完成检查点；空值使用显式空字符串，零和布尔值保持类型。回读失败、被截断或不一致时停止，该单元格不记为完成；已写入的远端数据不会自动回滚，重试前应核对目标。反向身份同时需要 Sheets 读写权限。延迟可见、公式或目标列转换可能使回读不一致，本版不自动忽略差异；已完成的旧检查点不会被批量重新验证。
+
+上述接口检查基于官方源码、合成数据的实际 CLI `--dry-run` 及严格本地接口替身；未用真实业务表格执行写入，不代表验证了任意租户的权限、附件下载授权或服务端一致性时序。
+
 ### Base → Sheet 为什么不是原生附件
 
-飞书开放接口目前不支持把 PDF 写为 Sheet 单元格原生附件。反向模式会保存 PDF 到本地，并把附件文件名清单写入 Sheet。
+本工具的反向模式保存 PDF 到本地，并把附件文件名清单写入 Sheet；尚未实现 Sheets 原生附件上传。
 
 ### 权限不足
 

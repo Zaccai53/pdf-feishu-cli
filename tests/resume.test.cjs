@@ -33,10 +33,26 @@ if(args[0]==='base'&&args[1]==='+record-list'){
  if(data.listMalformed)body={message:'synthetic unexpected payload'};
  console.log(JSON.stringify(data.bareMatrix?body:{data:body}));
 }
-else if(args[0]==='sheets'&&args[1]==='+info')console.log(JSON.stringify({sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}));
+else if(args[0]==='sheets'&&args[1]==='+workbook-info')console.log(JSON.stringify({ok:true,data:{sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}}));
 else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
 else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:data.fields||[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
-else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[data.headers||['Title','Files']]:data.values}}}));
+else if(args[0]==='sheets'&&args[1]==='+cells-get'){
+ if(args.includes('--value-render-option')||option('--range').includes('!')||option('--include')!=='value'||!args.includes('--skip-hidden=false')){console.error('invalid current Sheets read flags');process.exit(2);}
+ const range=option('--range'),parts=range.match(/^([A-Z]+)([0-9]+)(?::([A-Z]+)([0-9]+))?$/);
+ if(!parts){console.error('bad test range');process.exit(2);}
+ const toCol=s=>[...s].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0);
+ const letter=n=>{let s='';while(n){n--;s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26)}return s};
+ const first=Number(parts[2]),last=Number(parts[4]||first),left=toCol(parts[1]),right=toCol(parts[3]||parts[1]);
+ const saved=JSON.parse(fs.readFileSync(path.join(root,'cells.json'),'utf8'));
+ const isReadback=Object.hasOwn(saved,range);
+ if((isReadback&&data.readbackOutput)||(!isReadback&&first!==1&&data.sheetOutput)){console.log(JSON.stringify(isReadback?data.readbackOutput:data.sheetOutput));process.exit(0);}
+ if(first===1&&data.headerOutput){console.log(JSON.stringify(data.headerOutput));process.exit(0);}
+ const values=isReadback?[[data.readbackWrong?'wrong':saved[range]]]:first===1?[data.headers||['Title','Files']]:data.values;
+ const columns=Array.from({length:right-left+1},(_,i)=>letter(left+i));
+ const cells=Array.from({length:last-first+1},(_,r)=>columns.map((_,c)=>data.typedCells&&!isReadback&&first!==1?(values[r]?.[c]||{}):{value:values[r]?.[c]??null}));
+ console.log(JSON.stringify({ok:true,data:{has_more:false,ranges:[{range,actual_range:range,row_indices:Array.from({length:cells.length},(_,i)=>first+i),col_indices:columns,cells}]}}));
+}
+
 else if(args[0]==='docs'&&args[1]==='+media-download'){
  const mode=data.downloadModes?.[option('--token')]||data.downloadMode;
  if(mode==='missing'){console.log('{}');process.exit(0);}
@@ -69,11 +85,14 @@ else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
  if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);console.error('synthetic upload failure');process.exit(2);}
  console.log('{}');
 }
-else if(args[0]==='sheets'&&args[1]==='+write'){
+else if(args[0]==='sheets'&&args[1]==='+cells-set'){
  const cell=option('--range'),fail=path.join(root,'fail-once');
  if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')===cell){fs.unlinkSync(fail);console.error('synthetic write failure');process.exit(2);}
  const file=path.join(root,'cells.json'),cells=JSON.parse(fs.readFileSync(file,'utf8'));
- cells[cell]=JSON.parse(option('--values'))[0][0];fs.writeFileSync(file,JSON.stringify(cells));console.log('{}');
+ if(args.includes('--values')||!args.includes('--cells')){console.error('current Sheets writes require --cells');process.exit(2);}
+ const input=JSON.parse(option('--cells'));
+ if(input.length!==1||input[0].length!==1||!Object.hasOwn(input[0][0],'value')){console.error('expected one typed cell');process.exit(2);}
+ if(!data.writeNoop)cells[cell]=input[0][0].value;fs.writeFileSync(file,JSON.stringify(cells));console.log('{}');
 }else{console.error('Unexpected fake lark command');process.exit(90);}
 `;
   fs.writeFileSync(path.join(bin, 'lark-cli'), mock, { mode: 0o755 });
@@ -129,7 +148,7 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
 
 function succeeds(result) { assert.equal(result.status, 0, result.stderr || result.error?.message); }
 function refuses(result) { assert.notEqual(result.status, 0, result.stdout); }
-const mutations = calls => calls.filter(c => ['+write', '+record-batch-create', '+record-upload-attachment', '+media-download'].includes(c.args[1]));
+const mutations = calls => calls.filter(c => ['+cells-set', '+record-batch-create', '+record-upload-attachment', '+media-download'].includes(c.args[1]));
 
 test('deleted downloaded invoice is recovered on an identical rerun', t => {
   const f = fixture(t); succeeds(f.run());
@@ -158,7 +177,7 @@ test('unchanged partial export resumes only unfinished cells', t => {
   const f = fixture(t); fs.writeFileSync(path.join(f.root, 'fail-once'), 'B2'); refuses(f.run());
   const before = f.calls().length; succeeds(f.run());
   assert.deepEqual(f.read('cells.json'), { A2:'Invoice A', B2:'A.pdf', A3:'Invoice B', B3:'B.pdf' });
-  assert(!f.calls().slice(before).some(c => c.args[1] === '+write' && c.args.includes('A2')));
+  assert(!f.calls().slice(before).some(c => c.args[1] === '+cells-set' && c.args.includes('A2')));
 });
 
 test('changed forward attachments cannot be silently skipped by an old completion marker', t => {
@@ -187,7 +206,7 @@ for (const mode of ['missing', 'empty', 'fail']) test(`unsuccessful ${mode} down
   refuses(f.run());
   assert.equal(fs.readFileSync(file, 'utf8'), 'prior local contents');
   assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), previous);
-  assert(!mutations(f.calls().slice(before)).some(c => c.args[1] === '+write'));
+  assert(!mutations(f.calls().slice(before)).some(c => c.args[1] === '+cells-set'));
   assert(!fs.readdirSync(path.dirname(file)).some(name => name.includes('.partial-')));
   delete f.data.downloadMode; f.update(); succeeds(f.run());
   assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
@@ -332,7 +351,7 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) {
       assert.deepEqual(mutations(f.calls()), []);
       assert(!fs.existsSync(path.join(f.root, 'state.json')));
     } else {
-      assert(mutations(f.calls()).some(call => ['+write', '+record-upload-attachment'].includes(call.args[1])));
+      assert(mutations(f.calls()).some(call => ['+cells-set', '+record-upload-attachment'].includes(call.args[1])));
       assert(fs.existsSync(path.join(f.root, 'state.json')));
     }
   });
@@ -587,7 +606,7 @@ function gatePreload(f,operation) {
 
 for(const scenario of [
   {direction:'sheet-to-base',operation:'+record-upload-attachment'},
-  {direction:'base-to-sheet',operation:'+write'},
+  {direction:'base-to-sheet',operation:'+cells-set'},
   {direction:'sheet-to-base',operation:'+record-upload-attachment',alias:true},
 ])test(`concurrent migration refuses a busy checkpoint (${scenario.direction}${scenario.alias?', parent alias':''})`,async t=>{
   const first=fixture(t,scenario.direction),second=fixture(t,scenario.direction);
@@ -734,4 +753,107 @@ test('mapping preflight reverse wizard omits reserved and already assigned Sheet
   const offered=result.stdout.split('Base 字段 Amount')[1].split('Read ')[0];
   assert(!offered.includes('A: Title')&&!offered.includes('C: Files'));
   assert.deepEqual(mutations(f.calls()),[]);
+});
+
+function currentSheetOutput(range, rowIndices, colIndices, cells) {
+  return {ok:true,data:{has_more:false,ranges:[{range,actual_range:range,row_indices:rowIndices,col_indices:colIndices,cells}]}};
+}
+function currentPreview(result) { succeeds(result);return JSON.parse(result.stdout.slice(result.stdout.indexOf('['))); }
+
+test('current Sheets preserves typed values and attachment rich text with physical coordinates',t=>{
+  const f=fixture(t,'sheet-to-base');
+  f.data.sheetOutput=currentSheetOutput('B5:E6',[6,5],['E','D','C','B'],[
+    [{rich_text:[{type:'attachment',attachment_token:'token-B',attachment_name:'B.pdf',text:'file'}]},{value:false},{value:0},{value:'Invoice B'}],
+    [{rich_text:[{type:'attachment',attachment_token:'token-A',attachment_name:'A.pdf',text:'file'}]},{value:true},{value:42},{rich_text:[{type:'text',text:'Invoice '},{type:'link',text:'A',link:'https://example.test'}]}],
+  ]);f.update();
+  const extra=['--range','tab-fixture!B5:E6','--attachment-col','E','--field-map','{"B":"Title","C":"Amount","D":"Verified"}','--identity','bot'];
+  const preview=currentPreview(f.run([...extra,'--dry-run']));
+  assert.deepEqual(preview.map(row=>row.row),[5,6]);
+  assert.deepEqual(preview[0].fields,{Title:'Invoice A',Amount:42,Verified:true});
+  assert.deepEqual(preview[1].fields,{Title:'Invoice B',Amount:0,Verified:false});
+  assert.deepEqual(preview.map(row=>row.attachments[0]),[{token:'token-A',name:'A.pdf'},{token:'token-B',name:'B.pdf'}]);
+  succeeds(f.run(extra));assert.deepEqual(f.read('created-records.json').map(r=>r.fields),preview.map(r=>r.fields));
+  for(const call of f.calls().filter(c=>c.args[1]==='+cells-get')){
+    assert.equal(call.args[call.args.indexOf('--range')+1],'B5:E6');assert.equal(call.args[call.args.indexOf('--as')+1],'bot');
+  }
+});
+
+test('current Sheets unwraps an existing record ID instead of stringifying the cell object',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.typedCells=true;
+  f.data.values=[[{value:'rec-existing-A'},{rich_text:[{type:'attachment',attachment_token:'token-A',attachment_name:'A.pdf'}]}]];f.update();
+  succeeds(f.run(['--record-id-col','A','--field-map','{}']));
+  assert.equal(uploadCalls(f)[0].args[uploadCalls(f)[0].args.indexOf('--record-id')+1],'rec-existing-A');
+  assert(!f.calls().some(call=>call.args[1]==='+record-batch-create'));
+});
+
+for(const scope of ['top','range'])for(const flag of ['has_more','truncated','is_truncated','complete'])test(`current Sheets refuses ${scope} ${flag} incomplete reads`,t=>{
+  const f=fixture(t,'sheet-to-base');const output=currentSheetOutput('A2:B2',[2],['A','B'],[[{value:'Invoice A'},{value:f.data.values[0][1]}]]);
+  const target=scope==='top'?output.data:output.data.ranges[0];target[flag]=flag==='complete'?false:true;
+  f.data.sheetOutput=output;f.update();const result=f.run();refuses(result);assert.match(result.stderr,/incomplete|truncat/i);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+for(const scenario of [
+  {name:'clipped actual range',range:'A2:B3',change:r=>{r.actual_range='A2:B2';r.row_indices=[2];r.cells=r.cells.slice(0,1)}},
+  {name:'missing row coordinate',range:'A2:B3',change:r=>{r.row_indices=[2]}},
+  {name:'duplicate row coordinate',range:'A2:B3',change:r=>{r.row_indices=[2,2]}},
+  {name:'out of range row',range:'A2:B3',change:r=>{r.row_indices=[2,4]}},
+  {name:'missing column coordinate',range:'A2:B3',change:r=>{r.col_indices=['A']}},
+  {name:'duplicate column coordinate',range:'A2:B3',change:r=>{r.col_indices=['A','A']}},
+  {name:'unknown column coordinate',range:'A2:B3',change:r=>{r.col_indices=['A','?']}},
+  {name:'ragged cells',range:'A2:B3',change:r=>{r.cells[1].pop()}},
+  {name:'missing actual range',range:'A2:B3',change:r=>{delete r.actual_range}},
+  {name:'primitive cell without metadata',range:'A2:B3',change:r=>{r.cells[0][0]='Invoice A'}},
+])test(`current Sheets refuses ambiguous coordinates: ${scenario.name}`,t=>{
+  const f=fixture(t,'sheet-to-base');const output=currentSheetOutput(scenario.range,[2,3],['A','B'],[
+    [{value:'Invoice A'},{value:f.data.values[0][1]}],[{value:'Invoice B'},{value:f.data.values[0][1]}],
+  ]);scenario.change(output.data.ranges[0]);f.data.sheetOutput=output;f.update();
+  const result=f.run(['--range',scenario.range]);refuses(result);assert.match(result.stderr,/incomplete|coordinate|malformed/i);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('current Sheets rejects a conflicting range sheet qualifier before any CLI call',t=>{
+  const f=fixture(t,'sheet-to-base');const result=f.run(['--range','other-sheet!A2:B2']);refuses(result);
+  assert.match(result.stderr,/sheet.*conflict|conflict.*sheet/i);assert.deepEqual(f.calls(),[]);
+});
+
+test('current Sheets readback preserves zero, false and blank values before checkpointing',t=>{
+  const f=fixture(t);f.data.records=f.data.records.slice(0,1);Object.assign(f.data.records[0].fields,{Title:0,Verified:false,Blank:null});f.update();
+  fs.writeFileSync(path.join(f.root,'cells.json'),JSON.stringify({D2:'old value'}));
+  succeeds(f.run(['--field-map','{"Title":"A","Verified":"C","Blank":"D"}']));
+  assert.deepEqual(f.read('cells.json'),{A2:0,B2:'A.pdf',C2:false,D2:''});
+  const writes=f.calls().filter(c=>c.args[1]==='+cells-set'),reads=f.calls().filter(c=>c.args[1]==='+cells-get');
+  assert.equal(writes.length,4);assert.equal(reads.length,4);assert(f.state().records['rec-A'].complete);
+  for(const write of writes){const i=f.calls().findIndex(c=>JSON.stringify(c)===JSON.stringify(write));assert.equal(f.calls()[i+1].args[1],'+cells-get');}
+});
+
+for(const mode of ['wrong value','retained old value','truncated readback'])test(`current Sheets does not checkpoint ${mode}`,t=>{
+  const f=fixture(t);f.data.records=f.data.records.slice(0,1);
+  if(mode==='wrong value')f.data.readbackWrong=true;
+  if(mode==='retained old value'){f.data.writeNoop=true;fs.writeFileSync(path.join(f.root,'cells.json'),JSON.stringify({A2:'old value'}));}
+  if(mode==='truncated readback'){f.data.readbackOutput=currentSheetOutput('A2',[2],['A'],[[{value:'Invoice A'}]]);f.data.readbackOutput.data.has_more=true;}
+  f.update();const result=f.run();refuses(result);assert.match(result.stderr,/readback|incomplete/i);
+  const state=f.state().records['rec-A'];assert(!state.writtenCells.A);assert(!state.complete);
+  delete f.data.readbackWrong;delete f.data.writeNoop;delete f.data.readbackOutput;f.update();succeeds(f.run());
+  assert(f.state().records['rec-A'].complete);assert.equal(f.calls().filter(c=>c.args[1]==='+media-download').length,1);
+});
+
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`current Sheets ${direction} wizard retains clipped header column letters`,t=>{
+  const f=fixture(t,direction);const missing=direction==='sheet-to-base'?'--attachment-col':'--sheet-attachment-col';
+  f.args.splice(f.args.indexOf(missing),2);
+  f.data.headerOutput=currentSheetOutput('C1:D1',[1],['C','D'],[[{value:'Title'},{value:'Files'}]]);f.update();
+  const answers=direction==='sheet-to-base'?['','','','','2','','','','']:['','','','','','2',''];
+  const result=f.runInteractive(['--dry-run'],answers);succeeds(result);
+  assert.match(result.stdout,/C: Title/);assert.match(result.stdout,/D: Files/);
+  const start=result.stdout.lastIndexOf('\n['),preview=JSON.parse(result.stdout.slice(start));
+  if(direction==='sheet-to-base')assert.deepEqual(preview[0].fields,{Title:'Invoice A'});
+  else assert.deepEqual(preview[0].sheet_cells,{C:'Invoice A',D:'A.pdf'});
+  assert.deepEqual(mutations(f.calls()),[]);
+  assert(f.calls().some(call=>call.args[1]==='+workbook-info'));
+});
+
+test('current Sheets ignores note and validation metadata when finding attachments',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.typedCells=true;
+  f.data.values=[[{value:'Invoice A'},{value:null,note:'notAFileTokenButALongComment',data_validation:{range:'notAFileTokenButALongRange'}}]];f.update();
+  const preview=currentPreview(f.run(['--dry-run']));assert.deepEqual(preview,[]);assert.deepEqual(mutations(f.calls()),[]);
 });
