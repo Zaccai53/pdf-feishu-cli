@@ -241,6 +241,8 @@ npm run check
 
 检查包括两个源码文件的语法检查与断点续传回归测试。测试使用临时合成附件和独立的假 `lark-cli`，不会读取授权、访问真实飞书账号或写入真实表格。
 
+正向创建记录使用 Base v3 的 `create_records` 字段对象数组。旧版 CLI 文档曾展示 `fields/rows`，官方后续[修正文档及工作流测试](https://github.com/larksuite/cli/commit/78bf126bb08f4bd800486c1007223819a6c4f30f)；CLI 会原样转发 JSON，不能依靠其本地解析或 dry-run 判断接口字段是否正确。回归中的创建接口替身会校验该结构，并记录实际创建字段与附件目标记录的对应关系。
+
 ## License
 
 [MIT](LICENSE)

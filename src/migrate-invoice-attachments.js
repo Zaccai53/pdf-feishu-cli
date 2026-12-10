@@ -402,10 +402,8 @@ function createRecord(row, args) {
     return row.recordId;
   }
 
-  const fields = Object.keys(row.cells || {});
   const body = {
-    fields,
-    rows: [fields.map((field) => row.cells[field] ?? null)],
+    create_records: [row.cells || {}],
   };
   const output = runLark([
     "base",

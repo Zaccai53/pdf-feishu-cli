@@ -43,7 +43,19 @@ else if(args[0]==='docs'&&args[1]==='+media-download'){
  fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
  if(mode==='fail'){console.error('synthetic download failure');process.exit(2);}
  console.log('{}');
-}else if(args[0]==='base'&&args[1]==='+record-batch-create')console.log(JSON.stringify({record_id_list:['rec-created-'+log.length]}));
+}else if(args[0]==='base'&&args[1]==='+record-batch-create'){
+ const body=JSON.parse(option('--json'));
+ // Canonical base/v3 batch-create contract: each entry is a field map.
+ // A permissive fake used to accept any JSON, hiding the old fields/rows body.
+ if(!Array.isArray(body.create_records)||body.create_records.length!==1||body.fields||body.rows){
+  console.error('batch_create requires create_records field maps');process.exit(2);
+ }
+ const record={record_id:'rec-created-'+log.length,fields:body.create_records[0]};
+ const file=path.join(root,'created-records.json');
+ const records=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[];
+ records.push(record);fs.writeFileSync(file,JSON.stringify(records));
+ console.log(JSON.stringify({record_id_list:[record.record_id]}));
+}
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
  const fail=path.join(root,'fail-once');
  if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);console.error('synthetic upload failure');process.exit(2);}
@@ -198,6 +210,35 @@ test('forward partial upload reuses the created record on an unchanged retry', t
   assert(!f.calls().slice(before).some(c => c.args[1] === '+record-batch-create'));
   const finalBefore = f.calls().length; succeeds(f.run());
   assert.deepEqual(mutations(f.calls().slice(finalBefore)), []);
+});
+
+test('forward creation writes mapped text, zero, false and empty cells to the attachment target', t => {
+  const f=fixture(t,'sheet-to-base');
+  const attachment=f.data.values[0][1];
+  f.data.values=[['发票 "A"\n第二行',0,false,null,attachment]];f.update();
+  succeeds(f.run(['--range','A2:E2','--attachment-col','E','--field-map','{"A":"标题","B":"金额","C":"已核验","D":"备注"}']));
+  const [record]=f.read('created-records.json');
+  assert.deepEqual(record.fields,{'标题':'发票 "A"\n第二行','金额':0,'已核验':false,'备注':null});
+  const upload=f.calls().find(c=>c.args[1]==='+record-upload-attachment');
+  assert.equal(upload.args[upload.args.indexOf('--record-id')+1],record.record_id);
+  assert.equal(f.state().rows['2'].recordId,record.record_id);
+  assert.equal(f.state().rows['2'].complete,true);
+});
+
+test('fallback titles create separate target records and a completed retry creates none', t => {
+  const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--field-map'),2);
+  f.data.values=[['',[{fileToken:'token-A',name:'A.pdf'}]],['',[{fileToken:'token-B',name:'B.pdf'}]]];f.update();
+  const extra=['--range','A10:B11','--title-field','Title','--title-template','发票 {{row}}'];
+  succeeds(f.run(extra));
+  const records=f.read('created-records.json');
+  assert.deepEqual(records.map(r=>r.fields),[{Title:'发票 10'},{Title:'发票 11'}]);
+  assert.equal(new Set(records.map(r=>r.record_id)).size,2);
+  const uploads=f.calls().filter(c=>c.args[1]==='+record-upload-attachment');
+  assert.deepEqual(uploads.map(c=>c.args[c.args.indexOf('--record-id')+1]),records.map(r=>r.record_id));
+  for(const [index,row] of ['10','11'].entries())assert.equal(f.state().rows[row].recordId,records[index].record_id);
+  const before=f.calls().length;succeeds(f.run(extra));
+  assert.deepEqual(mutations(f.calls().slice(before)),[]);
+  assert.deepEqual(f.read('created-records.json'),records);
 });
 
 for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`${direction} dry run creates no checkpoint or migration effects`, t => {
