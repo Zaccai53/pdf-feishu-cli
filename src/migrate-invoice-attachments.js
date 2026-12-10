@@ -563,29 +563,40 @@ function migrateRows(rows, args) {
         try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
-      runLark([
-        "base",
-        "+record-upload-attachment",
-        "--as",
-        args.identity,
-        "--base-token",
-        args["base-token"],
-        "--table-id",
-        args["table-id"],
-        "--record-id",
-        row.recordId,
-        "--field-id",
-        args["base-attachment-field"],
-        "--file",
-        `./${localFile}`,
-        "--name",
-        attachment.name,
-      ], { allowEmpty: true, cwd: tempRoot });
-      rowState.uploadedTokens[attachment.token] = {
-        name: attachment.name,
-        uploadedAt: new Date().toISOString(),
-      };
-      saveState(stateFile, state);
+      // Current lark-cli derives attachment names from local basenames. Keep
+      // the existing cache layout, but expose each upload under its own name.
+      const uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
+      const trimmedName = attachment.name.trim();
+      const uploadName = !trimmedName || trimmedName === "." || trimmedName === ".."
+        ? `attachment-${index + 1}.pdf` : trimmedName;
+      try {
+        const uploadFile = path.join(uploadDirectory, uploadName);
+        try { fs.linkSync(destination, uploadFile); }
+        catch { fs.copyFileSync(destination, uploadFile, fs.constants.COPYFILE_EXCL); }
+        runLark([
+          "base",
+          "+record-upload-attachment",
+          "--as",
+          args.identity,
+          "--base-token",
+          args["base-token"],
+          "--table-id",
+          args["table-id"],
+          "--record-id",
+          row.recordId,
+          "--field-id",
+          args["base-attachment-field"],
+          "--file",
+          `./${uploadName}`,
+        ], { allowEmpty: true, cwd: uploadDirectory });
+        rowState.uploadedTokens[attachment.token] = {
+          name: attachment.name,
+          uploadedAt: new Date().toISOString(),
+        };
+        saveState(stateFile, state);
+      } finally {
+        fs.rmSync(uploadDirectory, { recursive: true, force: true });
+      }
     }
     rowState.complete = true;
     saveState(stateFile, state);

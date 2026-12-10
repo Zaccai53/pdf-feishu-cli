@@ -61,6 +61,10 @@ else if(args[0]==='docs'&&args[1]==='+media-download'){
  console.log(JSON.stringify(data.createEnvelope?{ok:true,data:result}:result));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
+ if(args.includes('--name')){console.error('--name is no longer supported; attachment names come from file basenames');process.exit(2);}
+ const file=path.resolve(option('--file'));
+ log[log.length-1].file={name:path.basename(file),content:fs.readFileSync(file,'utf8')};
+ fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
  const fail=path.join(root,'fail-once');
  if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);console.error('synthetic upload failure');process.exit(2);}
  console.log('{}');
@@ -103,7 +107,7 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
   return {
     root, args, data,
     update() { fs.writeFileSync(path.join(root, 'input.json'), JSON.stringify(data)); },
-    run(extra = []) { return spawnSync(process.execPath, [cli, ...args, ...extra], {
+    run(extra = [], { preload } = {}) { return spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), cli, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
     }); },
     runInteractive(extra = [], answers = []) { return spawnSync(process.execPath, ['--require', prompter, cli, ...args, ...extra], {
@@ -393,8 +397,7 @@ test('a valid forward download replaces stale cache only after receiving fresh b
   fs.writeFileSync(path.join(cache, '2-A.pdf'), 'stale cache');
   succeeds(f.run());
   const upload = f.calls().find(call => call.args[1] === '+record-upload-attachment');
-  const file = upload.args[upload.args.indexOf('--file') + 1];
-  assert.equal(fs.readFileSync(path.resolve(upload.cwd, file), 'utf8'), pdf('token-A'));
+  assert.equal(upload.file.content, pdf('token-A'), 'the fake uploader reads the bytes before temporary names are cleaned');
   assert(f.state().rows['2'].complete);
   assert(!fs.readdirSync(cache).some(name => name.includes('.partial-')));
 });
@@ -487,4 +490,71 @@ test('reverse preview includes attachment-free records and exactly matches later
   assert.deepEqual(f.read('cells.json'),plannedCells);
   assert.equal(plannedCells.A3,'Invoice B');
   assert.equal(plannedCells.B3,'');
+});
+
+const uploadCalls = f => f.calls().filter(call => call.args[1] === '+record-upload-attachment');
+const stagedNames = f => fs.readdirSync(path.join(f.root, 'cache')).filter(name => name.startsWith('.upload-'));
+
+test('current upload interface preserves the sanitized basename and source bytes', t => {
+  const f=fixture(t,'sheet-to-base');
+  f.data.values[0][1][0].name='财务 汇总 #1:复核.pdf';f.update();
+  succeeds(f.run());
+  const [upload]=uploadCalls(f);
+  assert(!upload.args.includes('--name'));
+  assert.equal(upload.file.name,'财务 汇总 #1_复核.pdf');
+  assert.equal(upload.file.content,pdf('token-A'));
+  assert.equal(fs.readFileSync(path.join(f.root,'cache','2-财务 汇总 #1_复核.pdf'),'utf8'),pdf('token-A'));
+  assert.deepEqual(stagedNames(f),[]);
+  const before=f.calls().length;succeeds(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)),[],'a completed retry performs no new attachment writes');
+});
+
+test('current upload interface keeps same-name files separate without renaming their attachments', t => {
+  const f=fixture(t,'sheet-to-base');
+  f.data.values[0][1].push({fileToken:'token-B',name:'A.pdf'});f.update();
+  succeeds(f.run());
+  const uploads=uploadCalls(f);
+  assert.deepEqual(uploads.map(call=>call.file.name),['A.pdf','A.pdf']);
+  assert.deepEqual(uploads.map(call=>call.file.content),[pdf('token-A'),pdf('token-B')]);
+  assert.notEqual(uploads[0].cwd,uploads[1].cwd);
+  assert.deepEqual(stagedNames(f),[]);
+});
+
+test('current upload interface cleans a failed staging directory and reuses the existing record', t => {
+  const f=fixture(t,'sheet-to-base');fs.writeFileSync(path.join(f.root,'fail-once'),'upload');
+  refuses(f.run());const record=f.state().rows['2'].recordId;
+  assert(record);assert.deepEqual(f.state().rows['2'].uploadedTokens,{});assert.deepEqual(stagedNames(f),[]);
+  succeeds(f.run());
+  assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
+  assert.equal(f.state().rows['2'].recordId,record);
+  assert.equal(uploadCalls(f).at(-1).file.content,pdf('token-A'));
+  assert.deepEqual(stagedNames(f),[]);
+});
+
+for(const name of ['.','..','   '])test(`current upload interface uses a safe local name for ${JSON.stringify(name)}`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.values[0][1][0].name=name;f.update();
+  succeeds(f.run());
+  assert.equal(uploadCalls(f)[0].file.name,'attachment-1.pdf');
+  assert.equal(uploadCalls(f)[0].file.content,pdf('token-A'));
+  assert.deepEqual(stagedNames(f),[]);
+});
+
+test('current upload interface copies the verified cache if hard links are unavailable', t => {
+  const f=fixture(t,'sheet-to-base');const preload=path.join(f.root,'no-hardlinks.cjs');
+  fs.writeFileSync(preload,"require('node:fs').linkSync=()=>{throw Object.assign(new Error('synthetic unsupported hard link'),{code:'EPERM'})};");
+  succeeds(f.run([],{preload}));
+  assert.equal(uploadCalls(f)[0].file.name,'A.pdf');
+  assert.equal(uploadCalls(f)[0].file.content,pdf('token-A'));
+  assert.deepEqual(stagedNames(f),[]);
+});
+
+test('current upload interface retains the confirmed receipt when cleanup fails', t => {
+  const f=fixture(t,'sheet-to-base');const preload=path.join(f.root,'no-staging-cleanup.cjs');
+  fs.writeFileSync(preload,"const fs=require('node:fs'),path=require('node:path'),remove=fs.rmSync;fs.rmSync=(file,options)=>{if(path.basename(String(file)).startsWith('.upload-'))throw new Error('synthetic staging cleanup failure');return remove(file,options)};");
+  const result=f.run([],{preload});refuses(result);assert.match(result.stderr,/synthetic staging cleanup failure/);
+  assert(f.state().rows['2'].uploadedTokens['token-A'],'a completed remote upload is checkpointed before cleanup');
+  succeeds(f.run());
+  assert.equal(uploadCalls(f).length,1,'retry does not upload again after a local cleanup failure');
+  assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
+  assert(f.state().rows['2'].complete);
 });
