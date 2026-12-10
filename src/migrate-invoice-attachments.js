@@ -25,13 +25,13 @@ Usage:
 
 Options:
   --direction                        sheet-to-base (default) | base-to-sheet.
-  --sheet-url, --spreadsheet-token   Source spreadsheet URL or token.
-  --base-url                         Target Base URL.
-  --sheet-id                         Source sheet ID.
+  --sheet-url, --spreadsheet-token   Spreadsheet URL or token (source forward, target reverse).
+  --base-url                         Base URL (target forward, source reverse).
+  --sheet-id                         Sheet tab ID.
   --range                            Source range, e.g. A2:D100 or sheetId!A2:D100.
   --header-range                     Interactive mode header range. Default: A1:Z1.
   --attachment-col                   Attachment column as an absolute letter (D) or 1-based index in range.
-  --base-token                       Target Base token.
+  --base-token                       Base token, alternative to --base-url.
   --table-id                         Target Base table ID or table name.
   --base-attachment-field            Target Base attachment field ID or name.
   --field-map                        JSON object mapping source columns to Base fields.
@@ -178,14 +178,44 @@ function parseJson(text) {
 
 function extractTokenFromUrl(url, kind) {
   if (!url) return "";
-  const patterns = kind === "base"
-    ? [/\/base\/([^/?#]+)/, /[?&]base_token=([^&#]+)/]
-    : [/\/sheets\/([^/?#]+)/, /[?&]spreadsheet_token=([^&#]+)/];
-  for (const pattern of patterns) {
-    const match = String(url).match(pattern);
-    if (match) return decodeURIComponent(match[1]);
+  let reference;
+  try { reference = new URL(String(url)); } catch { return ""; }
+  const match = reference.pathname.match(kind === "base" ? /\/base\/([^/]+)/ : /\/sheets\/([^/]+)/);
+  if (match) return decodeURIComponent(match[1]);
+  const tokenKey = kind === "base" ? "base_token" : "spreadsheet_token";
+  for (const parameter of reference.search.slice(1).split("&")) {
+    const separator = parameter.indexOf("=");
+    if (separator >= 0 && parameter.slice(0, separator) === tokenKey && parameter.slice(separator + 1)) {
+      return decodeURIComponent(parameter.slice(separator + 1));
+    }
   }
   return "";
+}
+
+function normalizeResourceReferences(args) {
+  for (const [kind, urlKey, tokenKey] of [
+    ["sheet", "sheet-url", "spreadsheet-token"], ["base", "base-url", "base-token"],
+  ]) {
+    const value = args[urlKey];
+    if (!value) continue;
+    let reference;
+    try { reference = new URL(value); } catch { throw new Error(`Invalid --${urlKey}: expected an absolute HTTP(S) URL`); }
+    if (!["http:", "https:"].includes(reference.protocol)) throw new Error(`Invalid --${urlKey}: expected an absolute HTTP(S) URL`);
+    let token;
+    try { token = extractTokenFromUrl(value, kind); } catch { throw new Error(`Invalid --${urlKey}: token encoding is malformed`); }
+    if (args[tokenKey] && token && args[tokenKey] !== token) {
+      throw new Error(`--${urlKey} conflicts with --${tokenKey}; provide references to the same resource`);
+    }
+    if (args[tokenKey] && !token) {
+      throw new Error(`Cannot verify --${urlKey} against --${tokenKey}; provide only one resource reference`);
+    }
+    if (!args[tokenKey] && token) args[tokenKey] = token;
+    if (kind === "base" && !args[tokenKey]) throw new Error("Unable to resolve --base-url; use a Base URL containing its token or provide --base-token alone");
+  }
+}
+
+function sheetReferenceArgs(args) {
+  return args["spreadsheet-token"] ? ["--spreadsheet-token", args["spreadsheet-token"]] : ["--url", args["sheet-url"]];
 }
 
 function extractQueryParam(url, key) {
@@ -366,7 +396,7 @@ function readSheetRows(args, range, options) {
   const output = runLark([
     "sheets", "+cells-get", "--as", args.identity, "--sheet-id", args["sheet-id"],
     "--range", plainRange, "--include", "value", "--skip-hidden=false",
-    ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ...sheetReferenceArgs(args),
   ]);
   return findValues(output, rangeInfo, options);
 }
@@ -916,7 +946,7 @@ function writeSheetCell(args, col, rowNumber, value) {
     `${col}${rowNumber}`,
     "--cells",
     JSON.stringify([[{ value }]]),
-    ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+    ...sheetReferenceArgs(args),
   ], { allowEmpty: true });
   const readback = readSheetRows(args, `${col}${rowNumber}`);
   const actual = sheetCellValue(readback[0].cells[0]) ?? "";
@@ -1016,8 +1046,7 @@ async function interactiveSetup(args) {
     if (!args["base-url"] && !args["base-token"]) {
       args["base-url"] = await askText(prompter, "目标 Base URL");
     }
-    args["base-token"] ||= extractTokenFromUrl(args["base-url"], "base");
-    args["spreadsheet-token"] ||= extractTokenFromUrl(args["sheet-url"], "sheet");
+    normalizeResourceReferences(args);
     if (!args["base-token"]) throw new Error("无法从 Base URL 解析 base token，请改用 --base-token。");
 
     const sheetInfo = runLark([
@@ -1025,7 +1054,7 @@ async function interactiveSetup(args) {
       "+workbook-info",
       "--as",
       args.identity,
-      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+      ...sheetReferenceArgs(args),
     ]);
     const sheets = extractSheets(sheetInfo);
     const urlSheetId = extractQueryParam(args["sheet-url"], "sheet");
@@ -1144,8 +1173,7 @@ async function reverseInteractiveSetup(args) {
     if (!args["sheet-url"] && !args["spreadsheet-token"]) {
       args["sheet-url"] = await askText(prompter, "目标 Sheet URL");
     }
-    args["base-token"] ||= extractTokenFromUrl(args["base-url"], "base");
-    args["spreadsheet-token"] ||= extractTokenFromUrl(args["sheet-url"], "sheet");
+    normalizeResourceReferences(args);
     if (!args["base-token"]) throw new Error("无法从 Base URL 解析 base token，请改用 --base-token。");
 
     const tablePayload = runLark([
@@ -1181,7 +1209,7 @@ async function reverseInteractiveSetup(args) {
       "+workbook-info",
       "--as",
       args.identity,
-      ...(args["sheet-url"] ? ["--url", args["sheet-url"]] : ["--spreadsheet-token", args["spreadsheet-token"]]),
+      ...sheetReferenceArgs(args),
     ]);
     const sheets = extractSheets(sheetInfo);
     const urlSheetId = extractQueryParam(args["sheet-url"], "sheet");
@@ -1245,6 +1273,7 @@ async function main() {
   args.identity ||= "user";
   args.direction ||= "sheet-to-base";
   if (args.direction === "reverse") args.direction = "base-to-sheet";
+  normalizeResourceReferences(args);
   if (args.direction === "base-to-sheet") {
     const wantsReverseInteractive = !args["table-id"] || !args["base-attachment-field"] || !args["sheet-id"] || !args["sheet-attachment-col"];
     if (wantsReverseInteractive) {

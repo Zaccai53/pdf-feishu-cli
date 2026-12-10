@@ -94,6 +94,12 @@ node src/migrate-invoice-attachments.js \
 
 去掉 `--dry-run` 后才会执行真实迁移。
 
+从 0.1.16 起，完整参数模式和向导均支持 `--base-url`，不必另行提取 Base token；可解析的 Sheet／Base URL 会统一使用其资源 token。URL 只接受绝对 HTTP(S) 地址，支持 `/sheets/<token>`、`/base/<token>` 及原有 token 查询参数。
+
+同一资源同时提供 URL 和 token 时，两者必须一致；不一致或无法核对的组合会在调用 `lark-cli`、创建检查点或下载目录之前停止。无法从链接直接取得 token 的 Sheet URL 仍可单独交给 `lark-cli` 处理，不保证 CLI 能解析任意链接。显式 `--sheet-id`、`--table-id` 仍可覆盖 URL 查询参数中的默认子表选择。
+
+默认检查点文件名保持原有规则，升级不会因本次解析修复改用新文件。续传仍须保持原参数；若切换 URL／token 表示或更改 URL 文本，请明确用 `--state-file` 指向已核对的原检查点，而不要删除原进度或依赖自动发现旧文件。
+
 ### 迁移到已有 Base 记录
 
 如果源 Sheet 某一列保存了目标 Base 的 `record_id`，可跳过创建记录：

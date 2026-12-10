@@ -1230,3 +1230,109 @@ test('checkpoint progress retains repair of an unusable download hash without re
   const effects = mutations(f.calls().slice(count)); assert.equal(effects.length, 1); assert.equal(effects[0].args[1], '+record-download-attachment');
   assert.match(f.state().records['rec-A'].downloadedTokens['token-A'].sha256, /^[a-f0-9]{64}$/);
 });
+
+function referenceOption(f, name, value) {
+  const flag = '--' + name, index = f.args.indexOf(flag);
+  if (index >= 0) f.args.splice(index, 2);
+  if (value !== undefined) f.args.push(flag, value);
+}
+const sheetReference = 'https://example.feishu.cn/sheets/sheet-fixture';
+const baseReference = 'https://example.feishu.cn/base/base-fixture';
+function referenceUrls(f) {
+  referenceOption(f, 'base-token'); referenceOption(f, 'spreadsheet-token');
+  referenceOption(f, 'base-url', baseReference); referenceOption(f, 'sheet-url', sheetReference);
+}
+function noReferenceActivity(f) {
+  assert.deepEqual(f.calls(), []);
+  for (const name of ['state.json', 'downloads', 'cache', '.migration-state']) assert(!fs.existsSync(path.join(f.root, name)), name);
+}
+for (const direction of ['sheet-to-base', 'base-to-sheet']) {
+  test(`resource references: complete ${direction} accepts Base and Sheet URLs without a wizard`, t => {
+    const f = fixture(t, direction); referenceUrls(f); succeeds(f.run());
+    assert(mutations(f.calls()).length > 0);
+    const reads = f.calls().filter(c => c.args[0] === 'sheets');
+    assert(reads.length > 0 && reads.every(c => c.args.includes('--spreadsheet-token') && !c.args.includes('--url')));
+  });
+  test(`resource references: matching URL and token pairs use one canonical Sheet identifier (${direction})`, t => {
+    const f = fixture(t, direction);
+    referenceOption(f, 'base-url', baseReference); referenceOption(f, 'sheet-url', sheetReference);
+    succeeds(f.run(['--dry-run']));
+    assert.deepEqual(mutations(f.calls()), []);
+    if (direction === 'sheet-to-base') assert(f.calls().filter(c => c.args[0] === 'sheets').every(c => c.args.includes('--spreadsheet-token') && !c.args.includes('--url')));
+  });
+  for (const kind of ['sheet', 'base']) test(`resource references: conflicting ${kind} identifiers stop before any activity (${direction})`, t => {
+    const f = fixture(t, direction);
+    referenceOption(f, kind + '-url', `https://example.feishu.cn/${kind === 'sheet' ? 'sheets' : 'base'}/other-resource`);
+    const result = f.run(); refuses(result);
+    assert.match(result.stderr, kind === 'sheet' ? /conflicts with --spreadsheet-token/ : /conflicts with --base-token/);
+    noReferenceActivity(f);
+  });
+  for (const kind of ['sheet', 'base']) test(`resource references: malformed ${kind} URL is rejected before activity (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, kind + '-url', 'not-an-absolute-url');
+    const result = f.run(); refuses(result); assert.match(result.stderr, new RegExp('Invalid --' + kind + '-url'));
+    noReferenceActivity(f);
+  });
+  for (const kind of ['sheet', 'base']) test(`resource references: non-HTTP ${kind} URL is rejected before activity (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, kind + '-url', `file:///${kind === 'sheet' ? 'sheets/sheet' : 'base/base'}-fixture`);
+    const result = f.run(); refuses(result); assert.match(result.stderr, new RegExp('Invalid --' + kind + '-url'));
+    noReferenceActivity(f);
+  });
+  test(`resource references: token query parameters are resolved without forwarding an opaque URL (${direction})`, t => {
+    const f = fixture(t, direction); referenceUrls(f);
+    referenceOption(f, 'base-url', 'https://example.feishu.cn/open?base_token=base-fixture');
+    referenceOption(f, 'sheet-url', 'https://example.feishu.cn/open?spreadsheet_token=sheet-fixture');
+    succeeds(f.run());
+    assert(f.calls().filter(c => c.args[0] === 'sheets').every(c => c.args.includes('--spreadsheet-token') && !c.args.includes('--url')));
+  });
+  test(`resource references: a percent-encoded Base identifier is decoded once (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'base-token');
+    referenceOption(f, 'base-url', 'https://example.feishu.cn/base/%62ase-fixture'); succeeds(f.run());
+    assert(f.calls().filter(c => c.args[0] === 'base').every(c => c.args[c.args.indexOf('--base-token') + 1] === 'base-fixture'));
+  });
+  test(`resource references: an unverifiable Sheet URL plus token is not guessed (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'sheet-url', 'https://example.feishu.cn/wiki/opaque-reference');
+    const result = f.run(); refuses(result); assert.match(result.stderr, /Cannot verify --sheet-url against --spreadsheet-token/);
+    noReferenceActivity(f);
+  });
+  test(`resource references: a single unresolved Sheet URL retains the CLI fallback (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'spreadsheet-token');
+    referenceOption(f, 'sheet-url', 'https://example.feishu.cn/wiki/opaque-reference'); succeeds(f.run());
+    assert(f.calls().filter(c => c.args[0] === 'sheets').every(c => c.args.includes('--url') && !c.args.includes('--spreadsheet-token')));
+  });
+  test(`resource references: explicit tab and table choices may differ from URL query defaults (${direction})`, t => {
+    const f = fixture(t, direction);
+    referenceOption(f, 'sheet-url', sheetReference + '?sheet=other-tab');
+    referenceOption(f, 'base-url', baseReference + '?table=other-table'); succeeds(f.run());
+    assert(f.calls().filter(c => c.args[0] === 'sheets').every(c => c.args[c.args.indexOf('--sheet-id') + 1] === 'tab-fixture'));
+    assert(f.calls().filter(c => c.args.includes('--table-id')).every(c => c.args[c.args.indexOf('--table-id') + 1] === 'table-fixture'));
+  });
+  test(`resource references: URL and token forms resume the same explicit checkpoint (${direction})`, t => {
+    const f = fixture(t, direction); referenceUrls(f); succeeds(f.run());
+    const before = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), count = f.calls().length;
+    referenceOption(f, 'base-url'); referenceOption(f, 'sheet-url');
+    referenceOption(f, 'base-token', 'base-fixture'); referenceOption(f, 'spreadsheet-token', 'sheet-fixture');
+    succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(count)), []);
+    assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), before);
+  });
+  test(`resource references: the existing default checkpoint filename is retained (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'state-file'); referenceOption(f, 'spreadsheet-token');
+    referenceOption(f, 'sheet-url', sheetReference); succeeds(f.run());
+    assert.deepEqual(fs.readdirSync(path.join(f.root, '.migration-state')), [direction === 'sheet-to-base'
+      ? 'invoice-migration-a1bfa30ce530.json' : 'invoice-reverse-a1f7f4c78911.json']);
+  });
+  test(`resource references: an invalid URL entered in the wizard is stopped before CLI calls (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'base-token');
+    referenceOption(f, direction === 'sheet-to-base' ? 'attachment-col' : 'sheet-attachment-col');
+    const result = f.runInteractive(['--dry-run'], ['file:///base/base-fixture']);
+    refuses(result); assert.match(result.stderr, /Invalid --base-url/); noReferenceActivity(f);
+  });
+  test(`resource references: valid URLs entered in the wizard retain the existing prompts (${direction})`, t => {
+    const f = fixture(t, direction); referenceOption(f, 'base-token');
+    referenceOption(f, direction === 'sheet-to-base' ? 'attachment-col' : 'sheet-attachment-col');
+    const answers = direction === 'sheet-to-base' ? ['', '', '', '', '2', '', '', '', ''] : ['', '', '', '', '', '2', ''];
+    succeeds(f.runInteractive(['--dry-run'], [baseReference, ...answers])); assert.deepEqual(mutations(f.calls()), []);
+  });
+}
+test('resource references: help does not resolve otherwise invalid resource values', t => {
+  const f = fixture(t); succeeds(f.run(['--help', '--sheet-url', 'invalid', '--base-url', 'invalid'])); noReferenceActivity(f);
+});
