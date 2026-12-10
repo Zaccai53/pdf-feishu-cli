@@ -1,0 +1,182 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const cli = process.env.MIGRATION_TEST_CLI || path.resolve(__dirname, '../src/migrate-invoice-attachments.js');
+const pdf = token => `%PDF-1.4\nSynthetic invoice ${token}\n%%EOF\n`;
+
+function fixture(t, direction = 'base-to-sheet') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-migration-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, 'fake-bin');
+  fs.mkdirSync(bin);
+  const mock = `#!${process.execPath}
+const fs=require('node:fs'),path=require('node:path');
+const root=process.env.MIGRATION_TEST_ROOT,args=process.argv.slice(2);
+const data=JSON.parse(fs.readFileSync(path.join(root,'input.json'),'utf8'));
+const option=name=>args[args.indexOf(name)+1];
+const log=JSON.parse(fs.readFileSync(path.join(root,'log.json'),'utf8'));
+log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
+if(args[0]==='base'&&args[1]==='+record-list')console.log(JSON.stringify({data:{records:data.records,has_more:false}}));
+else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:data.values}}}));
+else if(args[0]==='docs'&&args[1]==='+media-download'){
+ if(data.downloadMode==='missing'){console.log('{}');process.exit(0);}
+ fs.writeFileSync(path.resolve(option('--output')), data.downloadMode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
+ if(data.downloadMode==='fail'){console.error('synthetic download failure');process.exit(2);}
+ console.log('{}');
+}else if(args[0]==='base'&&args[1]==='+record-batch-create')console.log(JSON.stringify({record_id_list:['rec-created-'+log.length]}));
+else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
+ const fail=path.join(root,'fail-once');
+ if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);console.error('synthetic upload failure');process.exit(2);}
+ console.log('{}');
+}
+else if(args[0]==='sheets'&&args[1]==='+write'){
+ const cell=option('--range'),fail=path.join(root,'fail-once');
+ if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')===cell){fs.unlinkSync(fail);console.error('synthetic write failure');process.exit(2);}
+ const file=path.join(root,'cells.json'),cells=JSON.parse(fs.readFileSync(file,'utf8'));
+ cells[cell]=JSON.parse(option('--values'))[0][0];fs.writeFileSync(file,JSON.stringify(cells));console.log('{}');
+}else{console.error('Unexpected fake lark command');process.exit(90);}
+`;
+  fs.writeFileSync(path.join(bin, 'lark-cli'), mock, { mode: 0o755 });
+  const data = {
+    records: ['A', 'B'].map(id => ({ record_id: `rec-${id}`, fields: {
+      Title: `Invoice ${id}`, Files: [{ file_token: `token-${id}`, name: `${id}.pdf` }],
+    } })),
+    values: [['Invoice A', [{ fileToken: 'token-A', name: 'A.pdf' }]]],
+  };
+  for (const [name, value] of Object.entries({ 'input.json': data, 'log.json': [], 'cells.json': {} })) {
+    fs.writeFileSync(path.join(root, name), JSON.stringify(value));
+  }
+  const args = direction === 'base-to-sheet' ? [
+    '--direction', direction, '--base-token', 'base-fixture', '--table-id', 'table-fixture',
+    '--base-attachment-field', 'Files', '--spreadsheet-token', 'sheet-fixture', '--sheet-id', 'tab-fixture',
+    '--sheet-attachment-col', 'B', '--field-map', '{"Title":"A"}', '--download-dir', path.join(root, 'downloads'),
+  ] : [
+    '--spreadsheet-token', 'sheet-fixture', '--sheet-id', 'tab-fixture', '--range', 'A2:B2',
+    '--attachment-col', 'B', '--base-token', 'base-fixture', '--table-id', 'table-fixture',
+    '--base-attachment-field', 'Files', '--field-map', '{"A":"Title"}', '--temp-dir', path.join(root, 'cache'),
+  ];
+  args.push('--state-file', path.join(root, 'state.json'));
+  return {
+    root, args, data,
+    update() { fs.writeFileSync(path.join(root, 'input.json'), JSON.stringify(data)); },
+    run(extra = []) { return spawnSync(process.execPath, [cli, ...args, ...extra], {
+      cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
+    }); },
+    read(name) { return JSON.parse(fs.readFileSync(path.join(root, name), 'utf8')); },
+    calls() { return this.read('log.json'); },
+    state() { return this.read('state.json'); },
+  };
+}
+
+function succeeds(result) { assert.equal(result.status, 0, result.stderr || result.error?.message); }
+function refuses(result) { assert.notEqual(result.status, 0, result.stdout); }
+const mutations = calls => calls.filter(c => ['+write', '+record-batch-create', '+record-upload-attachment', '+media-download'].includes(c.args[1]));
+
+test('deleted downloaded invoice is recovered on an identical rerun', t => {
+  const f = fixture(t); succeeds(f.run());
+  const file = f.state().records['rec-A'].downloadedTokens['token-A'].path;
+  fs.unlinkSync(file); const before = f.calls().length;
+  succeeds(f.run());
+  assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
+  assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+media-download').length, 1);
+});
+
+test('source reordering after partial export stops before overwriting existing target cells', t => {
+  const f = fixture(t); fs.writeFileSync(path.join(f.root, 'fail-once'), 'B2');
+  refuses(f.run()); assert.equal(f.read('cells.json').A2, 'Invoice A');
+  f.data.records.reverse(); f.update(); const before = f.calls().length;
+  refuses(f.run());
+  assert.deepEqual(f.read('cells.json'), { A2: 'Invoice A' });
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('unchanged completed export performs no repeated remote writes or downloads', t => {
+  const f = fixture(t); succeeds(f.run()); const before = f.calls().length;
+  succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('unchanged partial export resumes only unfinished cells', t => {
+  const f = fixture(t); fs.writeFileSync(path.join(f.root, 'fail-once'), 'B2'); refuses(f.run());
+  const before = f.calls().length; succeeds(f.run());
+  assert.deepEqual(f.read('cells.json'), { A2:'Invoice A', B2:'A.pdf', A3:'Invoice B', B3:'B.pdf' });
+  assert(!f.calls().slice(before).some(c => c.args[1] === '+write' && c.args.includes('A2')));
+});
+
+test('changed forward attachments cannot be silently skipped by an old completion marker', t => {
+  const f = fixture(t, 'sheet-to-base'); succeeds(f.run());
+  f.data.values[0][1].push({ fileToken:'token-new', name:'new.pdf' }); f.update();
+  const before = f.calls().length; refuses(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('same-size corruption and empty downloads are detected and recovered', t => {
+  const f = fixture(t); succeeds(f.run());
+  const file = f.state().records['rec-A'].downloadedTokens['token-A'].path;
+  for (const contents of [pdf('token-X'), '']) {
+    fs.writeFileSync(file, contents); const before = f.calls().length;
+    succeeds(f.run()); assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
+    assert.equal(mutations(f.calls().slice(before)).filter(c => c.args[1] === '+media-download').length, 1);
+  }
+});
+
+for (const mode of ['missing', 'empty', 'fail']) test(`unsuccessful ${mode} download retains checkpoint and existing local file`, t => {
+  const f = fixture(t); succeeds(f.run());
+  const file = f.state().records['rec-A'].downloadedTokens['token-A'].path;
+  fs.writeFileSync(file, 'prior local contents');
+  const previous = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  f.data.downloadMode = mode; f.update(); const before = f.calls().length;
+  refuses(f.run());
+  assert.equal(fs.readFileSync(file, 'utf8'), 'prior local contents');
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), previous);
+  assert(!mutations(f.calls().slice(before)).some(c => c.args[1] === '+write'));
+  assert(!fs.readdirSync(path.dirname(file)).some(name => name.includes('.partial-')));
+  delete f.data.downloadMode; f.update(); succeeds(f.run());
+  assert.equal(fs.readFileSync(file, 'utf8'), pdf('token-A'));
+});
+
+for (const [label, extra] of [
+  ['destination row', ['--sheet-start-row', '20']],
+  ['field map', ['--field-map', '{"Title":"C"}']],
+  ['download directory', ['--download-dir', 'another-export']],
+  ['Base view', ['--base-view-id', 'view-other']],
+]) test(`changed ${label} cannot reuse an explicit checkpoint`, t => {
+  const f = fixture(t); succeeds(f.run()); const before = f.calls().length;
+  const previous = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  refuses(f.run(extra)); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), previous);
+});
+
+test('changed reverse field contents stop before writes', t => {
+  const f = fixture(t); succeeds(f.run()); const before = f.calls().length;
+  f.data.records[0].fields.Title = 'Revised invoice'; f.update();
+  refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('legacy progress is retained and requires review rather than silently binding to current input', t => {
+  const f = fixture(t); const legacy = '{"records":{"rec-A":{"complete":true}}}\n';
+  fs.writeFileSync(path.join(f.root, 'state.json'), legacy);
+  const result = f.run(); refuses(result); assert.match(result.stderr, /Legacy resume state/);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), legacy);
+  assert.deepEqual(mutations(f.calls()), []);
+});
+
+test('forward partial upload reuses the created record on an unchanged retry', t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const recordId = f.state().rows['2'].recordId; const before = f.calls().length;
+  succeeds(f.run()); assert.equal(f.state().rows['2'].recordId, recordId);
+  assert(!f.calls().slice(before).some(c => c.args[1] === '+record-batch-create'));
+  const finalBefore = f.calls().length; succeeds(f.run());
+  assert.deepEqual(mutations(f.calls().slice(finalBefore)), []);
+});
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`${direction} dry run creates no checkpoint or migration effects`, t => {
+  const f = fixture(t, direction); succeeds(f.run(['--dry-run']));
+  assert(!fs.existsSync(path.join(f.root, 'state.json')));
+  assert(!fs.existsSync(path.join(f.root, 'downloads')));
+  assert(!fs.existsSync(path.join(f.root, 'cache')));
+  assert.deepEqual(mutations(f.calls()), []);
+});

@@ -1,0 +1,91 @@
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function digest(value) {
+  const text = JSON.stringify(value, (_key, item) => isObject(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    : item);
+  return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+function saveState(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+  let fd;
+  try {
+    fd = fs.openSync(temporary, "wx", 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(state, null, 2)}\n`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, file);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+}
+
+function prepareState(file, scope, plan) {
+  const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  if (!isObject(state)) throw new Error(`Invalid resume state; original file was retained: ${file}`);
+  for (const key of ["rows", "records"]) {
+    if (state[key] !== undefined && !isObject(state[key])) {
+      throw new Error(`Invalid resume state ${key}; original file was retained: ${file}`);
+    }
+    for (const entry of Object.values(state[key] || {})) {
+      if (!isObject(entry) || ["uploadedTokens", "downloadedTokens", "writtenCells"].some(
+        name => entry[name] !== undefined && !isObject(entry[name]),
+      )) throw new Error(`Invalid resume progress; original file was retained: ${file}`);
+    }
+  }
+  const expected = { version: 1, scopeHash: digest(scope), planHash: digest(plan) };
+  if (state.resume === undefined) {
+    if (Object.keys(state.rows || {}).length || Object.keys(state.records || {}).length) {
+      throw new Error(`Legacy resume state cannot verify its source and destination. Review the existing migration before using a new checkpoint; original file was retained: ${file}`);
+    }
+    state.resume = expected;
+    saveState(file, state);
+  } else {
+    if (!isObject(state.resume) || state.resume.version !== expected.version) {
+      throw new Error(`Unsupported resume state version; original file was retained: ${file}`);
+    }
+    if (state.resume.scopeHash !== expected.scopeHash) {
+      throw new Error(`Migration parameters changed. No migration writes were performed. Review the target before using a new checkpoint: ${file}`);
+    }
+    if (state.resume.planHash !== expected.planHash) {
+      throw new Error(`Migration source or row order changed. No migration writes were performed. Review the target before using a new checkpoint: ${file}`);
+    }
+  }
+  return state;
+}
+
+function fileReceipt(file) {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size === 0) throw new Error(`Downloaded attachment is not a nonempty regular file: ${file}`);
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    let bytes;
+    while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, bytes));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { size: stat.size, sha256: hash.digest("hex") };
+}
+
+function downloadIsCurrent(saved, file) {
+  if (!saved || saved.path !== file || !Number.isSafeInteger(saved.size) || !/^[a-f0-9]{64}$/.test(saved.sha256 || "")) return false;
+  try {
+    const current = fileReceipt(file);
+    return current.size === saved.size && current.sha256 === saved.sha256;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code) || error.message.startsWith("Downloaded attachment is not")) return false;
+    throw error;
+  }
+}
+
+module.exports = { prepareState, saveState, fileReceipt, downloadIsCurrent };

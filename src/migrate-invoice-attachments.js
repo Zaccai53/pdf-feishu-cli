@@ -6,6 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const readline = require("readline");
 const { spawnSync } = require("child_process");
+const { prepareState, saveState, fileReceipt, downloadIsCurrent } = require("./migration-state");
 
 function usage() {
   return `
@@ -468,31 +469,32 @@ function defaultReverseStateFile(args) {
   return path.resolve(".migration-state", `invoice-reverse-${digest}.json`);
 }
 
-function loadState(file) {
-  if (!fs.existsSync(file)) {
-    return { rows: {} };
-  }
-  return JSON.parse(fs.readFileSync(file, "utf8"));
-}
-
-function saveState(file, state) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+function migrationScope(args) {
+  const names = ["identity", "direction", "base-token", "table-id", "base-attachment-field", "sheet-id"];
+  if (args.direction === "base-to-sheet") names.push("base-view-id", "sheet-start-row", "sheet-attachment-col");
+  else names.push("range", "attachment-col", "record-id-col", "title-field", "title-template");
+  return {
+    parameters: Object.fromEntries(names.map(name => [name, args[name] || ""])),
+    spreadsheet: args["spreadsheet-token"] || extractTokenFromUrl(args["sheet-url"], "sheet") || args["sheet-url"],
+    fieldMap: args["field-map"] ? JSON.parse(args["field-map"]) : {},
+    downloadRoot: args.direction === "base-to-sheet" ? path.resolve(args["download-dir"] || "base-attachments-export") : null,
+  };
 }
 
 function migrateRows(rows, args) {
+  const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
+  const plan = rows.filter(row => row.attachments.length).map(({ rowNumber, cells, attachments, recordId }) => ({ rowNumber, cells, attachments, recordId }));
+  const state = prepareState(stateFile, migrationScope(args), plan);
+  state.rows ||= {};
   const tempRoot = path.resolve(args["temp-dir"] || fs.mkdtempSync(path.join(os.tmpdir(), "feishu-invoices-")));
   fs.mkdirSync(tempRoot, { recursive: true });
-  const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
-  const state = loadState(stateFile);
-  state.rows ||= {};
 
   console.log(`Resume state: ${stateFile}`);
 
   for (const row of rows) {
     if (!row.attachments.length) continue;
     const rowKey = String(row.rowNumber);
-    const rowState = state.rows[rowKey] || { uploadedTokens: {} };
+    const rowState = Object.hasOwn(state.rows, rowKey) ? state.rows[rowKey] : { uploadedTokens: {} };
     rowState.uploadedTokens ||= {};
 
     if (rowState.complete) {
@@ -647,42 +649,53 @@ function writeSheetCell(args, col, rowNumber, value) {
 
 function migrateReverseRows(rows, args) {
   const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
-  fs.mkdirSync(downloadRoot, { recursive: true });
   const stateFile = path.resolve(args["state-file"] || defaultReverseStateFile(args));
-  const state = loadState(stateFile);
+  const state = prepareState(stateFile, migrationScope(args), rows);
   state.records ||= {};
+  fs.mkdirSync(downloadRoot, { recursive: true });
   console.log(`Resume state: ${stateFile}`);
   console.log(`Attachment files: ${downloadRoot}`);
 
   for (const row of rows) {
-    const recordState = state.records[row.recordId] || { downloadedTokens: {}, writtenCells: {} };
+    const recordState = Object.hasOwn(state.records, row.recordId) ? state.records[row.recordId] : { downloadedTokens: {}, writtenCells: {} };
     recordState.downloadedTokens ||= {};
     recordState.writtenCells ||= {};
 
     for (let index = 0; index < row.attachments.length; index += 1) {
       const attachment = row.attachments[index];
-      if (recordState.downloadedTokens[attachment.token]) {
+      const recordDir = path.join(downloadRoot, sanitizeName(row.recordId));
+      const localFile = `${index + 1}-${attachment.name}`;
+      const destination = path.join(recordDir, localFile);
+      if (downloadIsCurrent(recordState.downloadedTokens[attachment.token], destination)) {
         console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: already downloaded, skipping`);
         continue;
       }
-      const recordDir = path.join(downloadRoot, sanitizeName(row.recordId));
       fs.mkdirSync(recordDir, { recursive: true });
-      const localFile = `${index + 1}-${attachment.name}`;
+      const temporary = `.${localFile}.partial-${crypto.randomBytes(8).toString("hex")}`;
+      const temporaryPath = path.join(recordDir, temporary);
       console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: downloading ${attachment.name}`);
-      runLark([
-        "docs",
-        "+media-download",
-        "--as",
-        args.identity,
-        "--token",
-        attachment.token,
-        "--output",
-        `./${localFile}`,
-        "--overwrite",
-      ], { cwd: recordDir });
+      let receipt;
+      try {
+        runLark([
+          "docs",
+          "+media-download",
+          "--as",
+          args.identity,
+          "--token",
+          attachment.token,
+          "--output",
+          `./${temporary}`,
+          "--overwrite",
+        ], { cwd: recordDir });
+        receipt = fileReceipt(temporaryPath);
+        fs.renameSync(temporaryPath, destination);
+      } finally {
+        try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
       recordState.downloadedTokens[attachment.token] = {
         name: attachment.name,
-        path: path.join(recordDir, localFile),
+        path: destination,
+        ...receipt,
         downloadedAt: new Date().toISOString(),
       };
       state.records[row.recordId] = recordState;
