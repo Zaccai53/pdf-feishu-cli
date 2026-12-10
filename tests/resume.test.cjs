@@ -35,7 +35,7 @@ if(args[0]==='base'&&args[1]==='+record-list'){
 }
 else if(args[0]==='sheets'&&args[1]==='+info')console.log(JSON.stringify({sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}));
 else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
-else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
+else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:data.fields||[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
 else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[['Title','Files']]:data.values}}}));
 else if(args[0]==='docs'&&args[1]==='+media-download'){
  const mode=data.downloadModes?.[option('--token')]||data.downloadMode;
@@ -50,11 +50,15 @@ else if(args[0]==='docs'&&args[1]==='+media-download'){
  if(!Array.isArray(body.create_records)||body.create_records.length!==1||body.fields||body.rows){
   console.error('batch_create requires create_records field maps');process.exit(2);
  }
- const record={record_id:'rec-created-'+log.length,fields:body.create_records[0]};
+ const fields={...body.create_records[0]};
+ if(Array.isArray(data.ignoredFields))for(const field of data.ignoredFields)delete fields[field.name];
+ const record={record_id:'rec-created-'+log.length,fields};
  const file=path.join(root,'created-records.json');
  const records=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[];
  records.push(record);fs.writeFileSync(file,JSON.stringify(records));
- console.log(JSON.stringify({record_id_list:[record.record_id]}));
+ const result={record_id_list:[record.record_id]};
+ if(Object.hasOwn(data,'ignoredFields'))result.ignored_fields=data.ignoredFields;
+ console.log(JSON.stringify(data.createEnvelope?{ok:true,data:result}:result));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
  const fail=path.join(root,'fail-once');
@@ -239,6 +243,55 @@ test('fallback titles create separate target records and a completed retry creat
   const before=f.calls().length;succeeds(f.run(extra));
   assert.deepEqual(mutations(f.calls().slice(before)),[]);
   assert.deepEqual(f.read('created-records.json'),records);
+});
+
+for(const createEnvelope of [false,true])test(`partial creation with ${createEnvelope?'wrapped':'bare'} ignored fields retains the ID and stops retries`,t=>{
+  const f=fixture(t,'sheet-to-base');
+  f.data.ignoredFields=[{id:'fld-title',name:'Title',reason:'READONLY: formula cannot be written'}];
+  f.data.createEnvelope=createEnvelope;f.update();
+  const result=f.run();refuses(result);
+  assert.match(result.stderr,/ignored fields/i);
+  assert.match(result.stderr,/Title/);
+  const [record]=f.read('created-records.json');
+  assert.deepEqual(record.fields,{},'the remote record exists but its requested ordinary cell was filtered');
+  assert.equal(f.state().rows['2'].recordId,record.record_id);
+  assert(!f.state().rows['2'].complete);
+  assert(!f.calls().some(c=>['+media-download','+record-upload-attachment'].includes(c.args[1])));
+  assert(!result.stdout.includes('Done.'));
+  const checkpoint=fs.readFileSync(path.join(f.root,'state.json'),'utf8'),before=f.calls().length;
+  // Changing the next response cannot silently waive the saved partial result.
+  f.data.ignoredFields=[];f.update();
+  const retry=f.run();refuses(retry);assert.match(retry.stderr,/ignored fields/i);
+  assert.deepEqual(mutations(f.calls().slice(before)),[]);
+  assert.equal(f.read('created-records.json').length,1);
+  assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),checkpoint);
+});
+
+test('malformed ignored-fields metadata stops after preserving a known created record',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.ignoredFields={unexpected:true};f.update();
+  const result=f.run();refuses(result);assert.match(result.stderr,/ignored.fields/i);
+  assert.equal(f.state().rows['2'].recordId,f.read('created-records.json')[0].record_id);
+  assert(!f.state().rows['2'].complete);
+  const before=f.calls().length;refuses(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+for(const ignoredFields of [[],null])test(`empty ignored-fields result ${JSON.stringify(ignoredFields)} allows normal migration`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.ignoredFields=ignoredFields;f.data.createEnvelope=true;f.update();
+  succeeds(f.run());assert.equal(f.state().rows['2'].complete,true);
+  assert.deepEqual(f.read('created-records.json')[0].fields,{Title:'Invoice A'});
+  assert.equal(f.calls().filter(c=>c.args[1]==='+record-upload-attachment').length,1);
+});
+
+test('mapping wizard excludes readonly fields from ordinary and fallback-title choices',t=>{
+  const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--attachment-col'),2);
+  const readonly=['created_at','updated_at','created_by','updated_by','auto_number','formula','lookup','not_support'];
+  f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'},
+    ...readonly.map(type=>({id:'fld-'+type,name:'Readonly-'+type,type}))];f.update();
+  const result=f.runInteractive(['--dry-run'],['','','','','2','','','','']);succeeds(result);
+  assert(result.stdout.includes('Title'));
+  for(const type of readonly)assert(!result.stdout.includes('Readonly-'+type),type+' must not be offered');
+  assert.deepEqual(mutations(f.calls()),[]);
 });
 
 for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`${direction} dry run creates no checkpoint or migration effects`, t => {

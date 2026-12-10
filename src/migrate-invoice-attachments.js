@@ -295,6 +295,13 @@ function extractFields(payload) {
   }));
 }
 
+function isWritableBaseField(field) {
+  const type = String(field.type).trim().toLowerCase();
+  return !type.includes("attachment") && ![
+    "created_at", "updated_at", "created_by", "updated_by", "auto_number", "formula", "lookup", "not_support",
+  ].includes(type);
+}
+
 function extractAttachments(value) {
   const found = [];
   const seen = new Set();
@@ -399,7 +406,7 @@ function valueToSheetText(value) {
 function createRecord(row, args) {
   if (args["record-id-col"]) {
     if (!row.recordId) throw new Error(`Row ${row.rowNumber} has attachments but no record_id`);
-    return row.recordId;
+    return { recordId: row.recordId };
   }
 
   const body = {
@@ -421,7 +428,18 @@ function createRecord(row, args) {
   if (ids.length !== 1) {
     throw new Error(`Created ${ids.length} records for row ${row.rowNumber}; cannot safely continue`);
   }
-  return ids[0];
+  const data = output?.data && !Array.isArray(output.data) ? output.data : output;
+  const ignored = data?.ignored_fields;
+  const creationIssue = ignored == null || (Array.isArray(ignored) && ignored.length === 0)
+    ? undefined
+    : `${Array.isArray(ignored) ? "Ignored fields" : "Invalid ignored_fields result"}: ${JSON.stringify(ignored)}`;
+  return { recordId: ids[0], creationIssue };
+}
+
+function requireCompleteCreation(rowState, rowNumber, stateFile) {
+  if (Object.hasOwn(rowState, "creationIssue")) {
+    throw new Error(`Row ${rowNumber}, existing Base record ${rowState.recordId}: ${rowState.creationIssue}. Review this partial record and the retained checkpoint before continuing: ${stateFile}`);
+  }
 }
 
 function extractRecordIds(output) {
@@ -495,6 +513,7 @@ function migrateRows(rows, args) {
     const rowKey = String(row.rowNumber);
     const rowState = Object.hasOwn(state.rows, rowKey) ? state.rows[rowKey] : { uploadedTokens: {} };
     rowState.uploadedTokens ||= {};
+    requireCompleteCreation(rowState, row.rowNumber, stateFile);
 
     if (rowState.complete) {
       console.log(`Row ${row.rowNumber}: already complete, skipping`);
@@ -502,10 +521,13 @@ function migrateRows(rows, args) {
     }
 
     if (!rowState.recordId) {
-      rowState.recordId = createRecord(row, args);
+      const creation = createRecord(row, args);
+      rowState.recordId = creation.recordId;
+      if (creation.creationIssue !== undefined) rowState.creationIssue = creation.creationIssue;
       state.rows[rowKey] = rowState;
       saveState(stateFile, state);
       console.log(`Row ${row.rowNumber}: created record ${rowState.recordId}`);
+      requireCompleteCreation(rowState, row.rowNumber, stateFile);
     } else {
       console.log(`Row ${row.rowNumber}: reusing record ${rowState.recordId}`);
     }
@@ -881,7 +903,7 @@ async function interactiveSetup(args) {
     args["base-attachment-field"] = await askChoice(prompter, "选择目标附件字段", attachmentChoices);
 
     const normalSourceColumns = sourceColumns.filter((item) => item.col !== args["attachment-col"]);
-    const writableFields = fields.filter((field) => !String(field.type).toLowerCase().includes("attachment"));
+    const writableFields = fields.filter(isWritableBaseField);
     const fieldMap = {};
     console.log("\n字段映射：每个源列选择一个 Base 字段；直接回车跳过。");
     for (const source of normalSourceColumns) {
@@ -903,7 +925,7 @@ async function interactiveSetup(args) {
 
     const textLikeFields = writableFields.filter((field) => {
       const type = String(field.type).toLowerCase();
-      return !type || type.includes("text") || type.includes("auto_number");
+      return !type || type.includes("text");
     });
     const titleChoices = [
       { label: "不使用标题字段", value: "" },
