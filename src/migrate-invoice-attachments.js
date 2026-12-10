@@ -6,7 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const readline = require("readline");
 const { spawnSync } = require("child_process");
-const { prepareState, saveState, fileReceipt, downloadIsCurrent } = require("./migration-state");
+const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock } = require("./migration-state");
 
 function usage() {
   return `
@@ -500,6 +500,10 @@ function migrationScope(args) {
 
 function migrateRows(rows, args) {
   const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
+  return withStateLock(stateFile, () => migrateRowsLocked(rows, args, stateFile));
+}
+
+function migrateRowsLocked(rows, args, stateFile) {
   const plan = rows.filter(row => row.attachments.length).map(({ rowNumber, cells, attachments, recordId }) => ({ rowNumber, cells, attachments, recordId }));
   const state = prepareState(stateFile, migrationScope(args), plan);
   state.rows ||= {};
@@ -545,6 +549,7 @@ function migrateRows(rows, args) {
       const temporaryPath = path.join(tempRoot, temporary);
       const progress = `${index + 1}/${row.attachments.length}`;
       console.log(`Row ${row.rowNumber} attachment ${progress}: downloading ${attachment.name}`);
+      let uploadDirectory;
       try {
         runLark([
           "docs",
@@ -558,21 +563,17 @@ function migrateRows(rows, args) {
           "--overwrite",
         ], { cwd: tempRoot });
         fileReceipt(temporaryPath);
-        fs.renameSync(temporaryPath, destination);
-      } finally {
-        try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
-      }
-      console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
-      // Current lark-cli derives attachment names from local basenames. Keep
-      // the existing cache layout, but expose each upload under its own name.
-      const uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
-      const trimmedName = attachment.name.trim();
-      const uploadName = !trimmedName || trimmedName === "." || trimmedName === ".."
-        ? `attachment-${index + 1}.pdf` : trimmedName;
-      try {
+        // Link from this process's unique download before publishing the shared
+        // cache name, which another independent migration may replace.
+        uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
+        const trimmedName = attachment.name.trim();
+        const uploadName = !trimmedName || trimmedName === "." || trimmedName === ".."
+          ? `attachment-${index + 1}.pdf` : trimmedName;
         const uploadFile = path.join(uploadDirectory, uploadName);
-        try { fs.linkSync(destination, uploadFile); }
-        catch { fs.copyFileSync(destination, uploadFile, fs.constants.COPYFILE_EXCL); }
+        try { fs.linkSync(temporaryPath, uploadFile); }
+        catch { fs.copyFileSync(temporaryPath, uploadFile, fs.constants.COPYFILE_EXCL); }
+        fs.renameSync(temporaryPath, destination);
+        console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
         runLark([
           "base",
           "+record-upload-attachment",
@@ -595,7 +596,11 @@ function migrateRows(rows, args) {
         };
         saveState(stateFile, state);
       } finally {
-        fs.rmSync(uploadDirectory, { recursive: true, force: true });
+        try {
+          try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
+        } finally {
+          if (uploadDirectory) fs.rmSync(uploadDirectory, { recursive: true, force: true });
+        }
       }
     }
     rowState.complete = true;
@@ -734,8 +739,12 @@ function writeSheetCell(args, col, rowNumber, value) {
 }
 
 function migrateReverseRows(rows, args) {
-  const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
   const stateFile = path.resolve(args["state-file"] || defaultReverseStateFile(args));
+  return withStateLock(stateFile, () => migrateReverseRowsLocked(rows, args, stateFile));
+}
+
+function migrateReverseRowsLocked(rows, args, stateFile) {
+  const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
   const state = prepareState(stateFile, migrationScope(args), rows);
   state.records ||= {};
   fs.mkdirSync(downloadRoot, { recursive: true });

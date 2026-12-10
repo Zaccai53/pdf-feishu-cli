@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const os = require("os");
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -9,6 +10,46 @@ function digest(value) {
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
     : item);
   return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+function withStateLock(file, action) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let canonical;
+  try { canonical = fs.realpathSync(file); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    canonical = path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+  }
+  const directory = `${canonical}.lock`;
+  try { fs.mkdirSync(directory, { mode: 0o700 }); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    let owner = "owner information unavailable";
+    try {
+      const name = fs.readdirSync(directory).find(name => /^owner-[\w-]+\.json$/.test(name));
+      const metadata = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+      owner = `PID ${metadata.pid} on ${metadata.hostname}, started ${metadata.startedAt}`;
+    } catch { /* Never remove an existing lock based on incomplete metadata. */ }
+    throw new Error(`Migration checkpoint is in use (${owner}): ${file}. No migration writes were performed. Lock: ${directory}`);
+  }
+  const ownerFile = path.join(directory, `owner-${process.pid}-${crypto.randomBytes(8).toString("hex")}.json`);
+  let failure;
+  try {
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+    return action();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      try { fs.unlinkSync(ownerFile); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      try { fs.rmdirSync(directory); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    } catch (error) {
+      const message = `Could not release migration lock ${directory}: ${error.message}`;
+      if (failure) failure.message += `; ${message}`;
+      else throw new Error(message);
+    }
+  }
 }
 
 function saveState(file, state) {
@@ -88,4 +129,4 @@ function downloadIsCurrent(saved, file) {
   }
 }
 
-module.exports = { prepareState, saveState, fileReceipt, downloadIsCurrent };
+module.exports = { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock };

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawnSync, spawn } = require('node:child_process');
 
 const cli = process.env.MIGRATION_TEST_CLI || path.resolve(__dirname, '../src/migrate-invoice-attachments.js');
 const pdf = token => `%PDF-1.4\nSynthetic invoice ${token}\n%%EOF\n`;
@@ -110,6 +110,14 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
     run(extra = [], { preload } = {}) { return spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), cli, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
     }); },
+    start(extra = [], { preload } = {}) {
+      const child=spawn(process.execPath,[...(preload?['--require',preload]:[]),cli,...args,...extra],{
+        cwd:root,env:{PATH:bin,MIGRATION_TEST_ROOT:root},stdio:['ignore','pipe','pipe'],
+      });
+      let stdout='',stderr='';child.stdout.on('data',chunk=>{stdout+=chunk});child.stderr.on('data',chunk=>{stderr+=chunk});
+      const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(status,signal)=>resolve({status,signal,stdout,stderr}))});
+      return {child,done};
+    },
     runInteractive(extra = [], answers = []) { return spawnSync(process.execPath, ['--require', prompter, cli, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root, MIGRATION_TEST_ANSWERS:JSON.stringify(answers) }, encoding:'utf8', timeout:15000,
     }); },
@@ -557,4 +565,96 @@ test('current upload interface retains the confirmed receipt when cleanup fails'
   assert.equal(uploadCalls(f).length,1,'retry does not upload again after a local cleanup failure');
   assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
   assert(f.state().rows['2'].complete);
+});
+
+function setOption(f,name,value) { f.args[f.args.indexOf(name)+1]=value; }
+async function waitForFile(file) {
+  const deadline=Date.now()+8000;
+  while(!fs.existsSync(file)) {
+    if(Date.now()>deadline)throw new Error(`synthetic process did not reach gate: ${file}`);
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+}
+function gatePreload(f,operation) {
+  const ready=path.join(f.root,'operation-ready'),release=path.join(f.root,'operation-release');
+  const preload=path.join(f.root,'hold-operation.cjs');
+  const gate=`fs.writeFileSync(${JSON.stringify(ready)},'ready');const end=Date.now()+8000;while(!fs.existsSync(${JSON.stringify(release)})){if(Date.now()>end)throw new Error('synthetic process gate timed out');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}`;
+  const source=operation==='link'
+    ? `const fs=require('node:fs'),path=require('node:path'),link=fs.linkSync;fs.linkSync=(source,target)=>{if(path.basename(target)==='A.pdf'){${gate}}return link(source,target)};`
+    : `const fs=require('node:fs'),cp=require('node:child_process'),spawn=cp.spawnSync;cp.spawnSync=(command,args,options)=>{if(args[1]===${JSON.stringify(operation)}){${gate}}return spawn(command,args,options)};`;
+  fs.writeFileSync(preload,source);return {preload,ready,release};
+}
+
+for(const scenario of [
+  {direction:'sheet-to-base',operation:'+record-upload-attachment'},
+  {direction:'base-to-sheet',operation:'+write'},
+  {direction:'sheet-to-base',operation:'+record-upload-attachment',alias:true},
+])test(`concurrent migration refuses a busy checkpoint (${scenario.direction}${scenario.alias?', parent alias':''})`,async t=>{
+  const first=fixture(t,scenario.direction),second=fixture(t,scenario.direction);
+  const checkpoint=path.join(first.root,'state.json');
+  let secondCheckpoint=checkpoint;
+  if(scenario.alias) {
+    const alias=path.join(second.root,'checkpoint-parent');
+    fs.symlinkSync(first.root,alias,process.platform==='win32'?'junction':'dir');secondCheckpoint=path.join(alias,'state.json');
+  }
+  setOption(second,'--state-file',secondCheckpoint);
+  if(scenario.direction==='base-to-sheet')setOption(second,'--download-dir',path.join(first.root,'downloads'));
+  const gate=gatePreload(first,scenario.operation),running=first.start([],{preload:gate.preload});
+  let completed;
+  try {
+    await waitForFile(gate.ready);
+    const before=fs.readFileSync(checkpoint,'utf8');
+    succeeds(second.run(['--dry-run']));
+    assert.deepEqual(mutations(second.calls()),[],'preview remains available without migration writes');
+    const blocked=second.run();refuses(blocked);assert.match(blocked.stderr,/checkpoint.*in use/i);
+    assert.deepEqual(mutations(second.calls()),[]);
+    assert.equal(fs.readFileSync(checkpoint,'utf8'),before,'busy rejection leaves the holder checkpoint untouched');
+  } finally {fs.writeFileSync(gate.release,'release');completed=await running.done;}
+  succeeds(completed);
+  assert(!fs.existsSync(checkpoint+'.lock'));
+  const before=second.calls().length;succeeds(second.run());
+  assert.deepEqual(mutations(second.calls().slice(before)),[],'retry after the first process finishes reuses its checkpoint');
+});
+
+test('concurrent migration sharing a cache uploads each source token own bytes',async t=>{
+  const first=fixture(t,'sheet-to-base'),second=fixture(t,'sheet-to-base');
+  second.data.values[0][1][0].fileToken='token-B';second.update();
+  setOption(second,'--temp-dir',path.join(first.root,'cache'));
+  const gate=gatePreload(first,'link'),running=first.start([],{preload:gate.preload});
+  let completed;
+  try {
+    await waitForFile(gate.ready);
+    succeeds(second.run());
+    assert.equal(fs.readFileSync(path.join(first.root,'cache','2-A.pdf'),'utf8'),pdf('token-B'));
+  } finally {fs.writeFileSync(gate.release,'release');completed=await running.done;}
+  succeeds(completed);
+  assert.equal(uploadCalls(first)[0].file.content,pdf('token-A'),'first process must not upload the other job cache bytes');
+  assert.equal(uploadCalls(second)[0].file.content,pdf('token-B'));
+});
+
+test('concurrent migration interrupted owner leaves a lock until explicitly reviewed',async t=>{
+  const f=fixture(t,'sheet-to-base'),gate=gatePreload(f,'+record-upload-attachment');
+  const running=f.start([],{preload:gate.preload});
+  try {await waitForFile(gate.ready);}finally{running.child.kill('SIGKILL');await running.done;}
+  const checkpoint=path.join(f.root,'state.json'),before=fs.readFileSync(checkpoint,'utf8');
+  assert(fs.existsSync(checkpoint+'.lock'),'abruptly interrupted progress is not assumed safe to replay');
+  const beforeCalls=f.calls().length;const blocked=f.run();refuses(blocked);
+  assert.match(blocked.stderr,/checkpoint.*in use/i);assert.deepEqual(mutations(f.calls().slice(beforeCalls)),[]);
+  assert.equal(fs.readFileSync(checkpoint,'utf8'),before);
+  // Only the synthetic owner was killed, before its upload call began.
+  fs.rmSync(checkpoint+'.lock',{recursive:true});succeeds(f.run());
+  assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
+  assert(f.state().rows['2'].complete);
+});
+
+test('concurrent migration ordinary upload failure releases the checkpoint',t=>{
+  const f=fixture(t,'sheet-to-base');fs.writeFileSync(path.join(f.root,'fail-once'),'upload');
+  refuses(f.run());assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
+  succeeds(f.run());assert(f.state().rows['2'].complete);
+});
+
+test('concurrent migration invalid state is preserved and releases its lock',t=>{
+  const f=fixture(t);fs.writeFileSync(path.join(f.root,'state.json'),'{damaged');
+  refuses(f.run());assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),'{damaged');
+  assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
 });

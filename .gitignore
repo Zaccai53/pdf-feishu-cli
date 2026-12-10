@@ -1,6 +1,7 @@
 node_modules/
 .DS_Store
 .migration-state/
+*.lock/
 base-attachments-export/
 invoice-export/
 *.log
