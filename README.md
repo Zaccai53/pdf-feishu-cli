@@ -98,6 +98,8 @@ node src/migrate-invoice-attachments.js \
 
 如果源 Sheet 某一列保存了目标 Base 的 `record_id`，可跳过创建记录：
 
+ID 列可以是读取范围的第一列，包括绝对列字母（如 `A`）、范围内从 1 开始的编号（如 `1`），或非 A 起始范围的第一列。此模式不要求普通字段映射或兜底标题；有附件的行缺少 ID 时会停止，不会改为新建记录。
+
 ```bash
 node src/migrate-invoice-attachments.js \
   --sheet-url "https://example.feishu.cn/sheets/shtxxxx" \

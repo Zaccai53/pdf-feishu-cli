@@ -346,12 +346,13 @@ function renderTemplate(template, rowNumber) {
 function buildRows(values, args, rangeInfo) {
   const attachmentIndex = sourceIndex(args["attachment-col"], rangeInfo);
   const recordIdIndex = args["record-id-col"] ? sourceIndex(args["record-id-col"], rangeInfo) : null;
+  const createsRecords = recordIdIndex === null;
   const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
   const mappedFields = Object.values(fieldMap);
   const titleField = args["title-field"];
   const fields = [...mappedFields];
-  if (!recordIdIndex && titleField && !fields.includes(titleField)) fields.push(titleField);
-  if (!recordIdIndex && fields.length === 0) {
+  if (createsRecords && titleField && !fields.includes(titleField)) fields.push(titleField);
+  if (createsRecords && fields.length === 0) {
     throw new Error("Creating Base records requires --field-map and/or --title-field. Use --record-id-col for existing records.");
   }
 
@@ -362,7 +363,7 @@ function buildRows(values, args, rangeInfo) {
     for (const [srcCol, baseField] of Object.entries(fieldMap)) {
       cells[baseField] = normalizeCell(row[sourceIndex(srcCol, rangeInfo)]);
     }
-    if (!recordIdIndex && titleField && cells[titleField] == null) {
+    if (createsRecords && titleField && cells[titleField] == null) {
       cells[titleField] = renderTemplate(args["title-template"] || "发票 {{row}}", rowNumber);
     }
     return {

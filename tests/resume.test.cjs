@@ -218,3 +218,48 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) {
     }
   });
 }
+
+for (const scenario of [
+  { label:'absolute first column', recordCol:'A', attachmentCol:'B', range:'A2:B2', index:0 },
+  { label:'relative first column', recordCol:'1', attachmentCol:'B', range:'A2:B2', index:0 },
+  { label:'shifted range first column', recordCol:'C', attachmentCol:'D', range:'C2:D2', index:0 },
+  { label:'later record column', recordCol:'B', attachmentCol:'C', range:'A2:C2', index:1 },
+]) test(`existing record ID in ${scenario.label} works without ordinary field mappings`, t => {
+  const f = fixture(t, 'sheet-to-base');
+  f.args.splice(f.args.indexOf('--field-map'), 2);
+  const attachment = f.data.values[0][1];
+  f.data.values[0] = scenario.index === 0 ? ['rec-existing-A', attachment] : ['unused', 'rec-existing-A', attachment];
+  f.update();
+  const extra = ['--record-id-col', scenario.recordCol, '--attachment-col', scenario.attachmentCol, '--range', scenario.range];
+  succeeds(f.run(extra));
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  const upload = f.calls().find(c => c.args[1] === '+record-upload-attachment');
+  assert(upload);
+  assert.equal(upload.args[upload.args.indexOf('--record-id') + 1], 'rec-existing-A');
+  const before = f.calls().length; succeeds(f.run(extra));
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('existing first-column record does not get a generated fallback title in preview', t => {
+  const f = fixture(t, 'sheet-to-base'); f.args.splice(f.args.indexOf('--field-map'), 2);
+  f.data.values[0][0] = 'rec-existing-A'; f.update();
+  const result = f.run(['--record-id-col', 'A', '--title-field', 'Title', '--dry-run']); succeeds(result);
+  const preview = JSON.parse(result.stdout.slice(result.stdout.indexOf('[\n')));
+  assert.equal(preview[0].record_id, 'rec-existing-A'); assert.deepEqual(preview[0].fields, {});
+  assert.deepEqual(mutations(f.calls()), []);
+});
+
+test('blank first-column record ID stops rather than creating a new record', t => {
+  const f = fixture(t, 'sheet-to-base'); f.args.splice(f.args.indexOf('--field-map'), 2);
+  f.data.values[0][0] = ''; f.update();
+  const result = f.run(['--record-id-col', 'A']); refuses(result);
+  assert.match(result.stderr, /has attachments but no record_id/);
+  assert.deepEqual(mutations(f.calls()), []);
+});
+
+test('new-record creation still requires mapped fields or a fallback title', t => {
+  const f = fixture(t, 'sheet-to-base'); f.args.splice(f.args.indexOf('--field-map'), 2);
+  const result = f.run(); refuses(result);
+  assert.match(result.stderr, /Creating Base records requires/);
+  assert.deepEqual(mutations(f.calls()), []);
+});
