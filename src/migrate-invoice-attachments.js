@@ -572,28 +572,57 @@ function migrateRows(rows, args) {
   }
 }
 
-function extractBaseRows(payload) {
-  const data = payload?.data || payload;
-  const rows = data?.data || data?.records || data?.items || [];
-  const fields = data?.fields || [];
-  const recordIds = data?.record_id_list || rows.map((row) => row.record_id || row.recordId || "");
+function recordListData(payload) {
+  // Inline matrices also have a `data` key, but that key is the row array,
+  // not an output envelope. Keep the adjacent fields/IDs/pagination metadata.
+  const data = payload?.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+    ? payload.data : payload;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Invalid record-list response: expected a page object");
+  }
+  return data;
+}
 
-  if (Array.isArray(rows) && rows.every((row) => Array.isArray(row))) {
-    return rows.map((row, index) => ({
-      recordId: recordIds[index] || `row_${index + 1}`,
+function extractBaseRows(payload) {
+  const data = recordListData(payload);
+  const rows = data.data ?? data.records ?? data.items;
+  if (!Array.isArray(rows)) throw new Error("Invalid record-list response: missing record rows");
+  const fields = data?.fields || [];
+  const recordIds = data?.record_id_list || [];
+  let records;
+
+  if (rows.every((row) => Array.isArray(row))) {
+    if (!Array.isArray(fields) || fields.some(field => typeof field !== "string" || !field)
+      || !Array.isArray(recordIds) || recordIds.length !== rows.length) {
+      throw new Error("Invalid record-list response: matrix fields or record IDs are missing");
+    }
+    records = rows.map((row, index) => ({
+      recordId: recordIds[index],
       cells: Object.fromEntries(fields.map((field, fieldIndex) => [field, row[fieldIndex]])),
     }));
+  } else {
+    records = rows.map((record, index) => {
+      if (!record || typeof record !== "object" || Array.isArray(record)) {
+        throw new Error("Invalid record-list response: record must be an object");
+      }
+      return {
+        recordId: record.record_id || record.recordId || recordIds[index],
+        cells: record.fields || record.cell_values || record,
+      };
+    });
   }
-
-  return rows.map((record, index) => ({
-    recordId: record.record_id || record.recordId || recordIds[index] || `row_${index + 1}`,
-    cells: record.fields || record.cell_values || record,
-  }));
+  if (records.some(record => typeof record.recordId !== "string" || !record.recordId.trim()
+    || !record.cells || typeof record.cells !== "object" || Array.isArray(record.cells))) {
+    throw new Error("Invalid record-list response: missing record ID or invalid fields");
+  }
+  return records;
 }
 
 function listBaseRows(args, fields) {
   const rows = [];
+  const recordIds = new Set();
   let offset = 0;
+  let revision;
   while (true) {
     const command = [
       "base",
@@ -615,10 +644,26 @@ function listBaseRows(args, fields) {
     fields.forEach((field) => command.push("--field-id", field));
 
     const output = runLark(command);
-    rows.push(...extractBaseRows(output));
-    const data = output?.data || {};
+    const data = recordListData(output);
+    if (typeof data.has_more !== "boolean") {
+      throw new Error("Invalid record-list response: missing has_more pagination metadata");
+    }
+    if (data.rev !== undefined && data.rev !== null) {
+      const currentRevision = JSON.stringify(data.rev);
+      if (revision !== undefined && revision !== currentRevision) {
+        throw new Error("Base source revision changed between pages; rerun after the source is stable");
+      }
+      revision = currentRevision;
+    }
+    const pageRows = extractBaseRows(data);
+    for (const row of pageRows) {
+      if (recordIds.has(row.recordId)) throw new Error(`Duplicate Base record ID across pages: ${row.recordId}`);
+      recordIds.add(row.recordId);
+    }
+    rows.push(...pageRows);
     if (!data.has_more) break;
-    offset += 200;
+    if (!pageRows.length) throw new Error("Base pagination returned no records while has_more is true");
+    offset += pageRows.length;
   }
   return rows;
 }
@@ -1030,7 +1075,7 @@ async function main() {
     const actionable = rows.filter((row) => row.attachments.length > 0);
     console.log(`Read ${rows.length} Base records; ${actionable.length} records contain attachments.`);
     if (args["dry-run"]) {
-      console.log(JSON.stringify(actionable.map((row) => ({
+      console.log(JSON.stringify(rows.map((row) => ({
         record_id: row.recordId,
         sheet_row: row.sheetRow,
         sheet_cells: row.sheetCells,

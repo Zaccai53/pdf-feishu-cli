@@ -20,7 +20,19 @@ const data=JSON.parse(fs.readFileSync(path.join(root,'input.json'),'utf8'));
 const option=name=>args[args.indexOf(name)+1];
 const log=JSON.parse(fs.readFileSync(path.join(root,'log.json'),'utf8'));
 log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
-if(args[0]==='base'&&args[1]==='+record-list')console.log(JSON.stringify({data:{records:data.records,has_more:false}}));
+if(args[0]==='base'&&args[1]==='+record-list'){
+ const offset=Number(option('--offset')||0);
+ if(data.emptyHasMore && offset){console.error('unexpected second request after an empty page');process.exit(2);}
+ const records=data.emptyHasMore?[]:data.pageSize?data.records.slice(offset,offset+data.pageSize):data.records;
+ const more=data.emptyHasMore||Boolean(data.pageSize&&offset+records.length<data.records.length);
+ let body={records,has_more:more};
+ if(data.listFormat==='matrix'){
+  const fields=['Title','Files'];body={fields,record_id_list:records.map(r=>r.record_id),data:records.map(r=>fields.map(f=>r.fields[f])),has_more:more};
+ }
+ if(data.revisionChanges)body.rev=offset?2:1;
+ if(data.listMalformed)body={message:'synthetic unexpected payload'};
+ console.log(JSON.stringify(data.bareMatrix?body:{data:body}));
+}
 else if(args[0]==='sheets'&&args[1]==='+info')console.log(JSON.stringify({sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}));
 else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
 else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
@@ -309,4 +321,76 @@ test('a failed same-name second attachment resumes without uploading the first i
   assert(f.state().rows['2'].uploadedTokens['token-B']);
   assert(f.state().rows['2'].complete);
   assert.equal(fs.readFileSync(path.join(f.root, 'cache', '2-A.pdf'), 'utf8'), pdf('token-B'));
+});
+
+for (const format of ['records', 'matrix']) test(`short ${format} pages continue from the actual number of returned records`, t => {
+  const f = fixture(t);
+  f.data.pageSize=1;f.data.listFormat=format;f.update();
+  succeeds(f.run());
+  assert.equal(f.read('cells.json').A3,'Invoice B');
+  assert.deepEqual(f.calls().filter(c=>c.args[1]==='+record-list').map(c=>c.args[c.args.indexOf('--offset')+1]),['0','1']);
+  assert(f.state().records['rec-A'].complete);
+  assert(f.state().records['rec-B'].complete);
+});
+
+test('an unwrapped inline matrix retains its fields, IDs, and pagination metadata', t => {
+  const f = fixture(t);f.data.pageSize=1;f.data.listFormat='matrix';f.data.bareMatrix=true;f.update();
+  succeeds(f.run());
+  assert.equal(f.read('cells.json').A2,'Invoice A');
+  assert.equal(f.read('cells.json').A3,'Invoice B');
+});
+
+test('an empty unfinished page stops after one read and before migration writes', t => {
+  const f = fixture(t);f.data.emptyHasMore=true;f.update();
+  const result=f.run();refuses(result);
+  assert.match(result.stderr,/pagination.*no records/i);
+  assert.equal(f.calls().filter(c=>c.args[1]==='+record-list').length,1);
+  assert.deepEqual(mutations(f.calls()),[]);
+  assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('a source revision change between pages stops before migration writes', t => {
+  const f = fixture(t);f.data.pageSize=1;f.data.revisionChanges=true;f.update();
+  const result=f.run();refuses(result);
+  assert.match(result.stderr,/revision changed/i);
+  assert.deepEqual(mutations(f.calls()),[]);
+  assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('duplicate record IDs across pages are rejected before using one checkpoint entry for two rows', t => {
+  const f = fixture(t);f.data.pageSize=1;f.data.records[1].record_id=f.data.records[0].record_id;f.update();
+  const result=f.run();refuses(result);
+  assert.match(result.stderr,/duplicate.*record/i);
+  assert.deepEqual(mutations(f.calls()),[]);
+});
+
+test('an unrecognized record-list response cannot be reported as a complete empty export', t => {
+  const f = fixture(t);f.data.listMalformed=true;f.update();
+  const result=f.run();refuses(result);
+  assert.match(result.stderr,/record.list.*response/i);
+  assert.deepEqual(mutations(f.calls()),[]);
+});
+
+test('missing real record IDs stop both object and matrix exports before mutation', t => {
+  for (const format of ['records','matrix']) {
+    const f=fixture(t);f.data.listFormat=format;f.data.records[1].record_id='';f.update();
+    const result=f.run();refuses(result);
+    assert.match(result.stderr,/record ID/i);
+    assert.deepEqual(mutations(f.calls()),[]);
+    assert(!fs.existsSync(path.join(f.root,'state.json')));
+  }
+});
+
+test('reverse preview includes attachment-free records and exactly matches later cell writes', t => {
+  const f=fixture(t);f.data.records[1].fields.Files=[];f.update();
+  const previewResult=f.run(['--dry-run']);succeeds(previewResult);
+  const preview=JSON.parse(previewResult.stdout.slice(previewResult.stdout.indexOf('[\n')));
+  assert.equal(preview.length,2,'ordinary fields on attachment-free records are still written');
+  assert.deepEqual(mutations(f.calls()),[]);
+  assert(!fs.existsSync(path.join(f.root,'state.json')));
+  const plannedCells=Object.fromEntries(preview.flatMap(row=>Object.entries(row.sheet_cells).map(([column,value])=>[`${column}${row.sheet_row}`,value])));
+  succeeds(f.run());
+  assert.deepEqual(f.read('cells.json'),plannedCells);
+  assert.equal(plannedCells.A3,'Invoice B');
+  assert.equal(plannedCells.B3,'');
 });
