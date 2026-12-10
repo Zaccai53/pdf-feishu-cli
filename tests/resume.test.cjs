@@ -169,6 +169,107 @@ function succeeds(result) { assert.equal(result.status, 0, result.stderr || resu
 function refuses(result) { assert.notEqual(result.status, 0, result.stdout); }
 const mutations = calls => calls.filter(c => ['+cells-set', '+record-batch-create', '+record-upload-attachment', '+media-download', '+record-download-attachment'].includes(c.args[1]));
 
+for (const [direction, option, value] of [
+  ['sheet-to-base', 'record-id-column', 'A'],
+  ['sheet-to-base', 'dryrun', 'true'],
+  ['sheet-to-base', 'statefile', 'old-checkpoint.json'],
+  ['sheet-to-base', 'as', 'bot'],
+  ['base-to-sheet', 'sheet-start-rows', '20'],
+  ['base-to-sheet', 'sheet-attachment-column', 'Z'],
+]) test(`CLI arguments refuse unknown --${option} before any migration activity`, t => {
+  const f = fixture(t, direction);
+  const result = f.run([`--${option}`, value]);
+  refuses(result); assert.match(result.stderr, new RegExp(`Unknown option: --${option}`));
+  assert.deepEqual(f.calls(), []);
+  assert(!fs.existsSync(path.join(f.root, 'state.json')));
+  assert(!fs.existsSync(path.join(f.root, direction === 'base-to-sheet' ? 'downloads' : 'cache')));
+});
+
+for (const direction of ['base-to-sheets', 'backward', 'SHEET-TO-BASE']) test(`CLI arguments refuse unknown direction ${direction} before choosing a migration`, t => {
+  const f = fixture(t, 'sheet-to-base');
+  const result = f.run(['--direction', direction]);
+  refuses(result); assert.match(result.stderr, /Invalid --direction/);
+  assert.deepEqual(f.calls(), []); assert(!fs.existsSync(path.join(f.root, 'state.json')));
+});
+
+for (const identity of ['robot', 'User']) test(`CLI arguments refuse unsupported identity ${identity} before invoking lark-cli`, t => {
+  const f = fixture(t, 'sheet-to-base');
+  const result = f.run(['--identity', identity]);
+  refuses(result); assert.match(result.stderr, /Invalid --identity/);
+  assert.deepEqual(f.calls(), []); assert(!fs.existsSync(path.join(f.root, 'state.json')));
+});
+
+test('CLI arguments refuse unknown options even beside help', t => {
+  const f = fixture(t);
+  const result = f.run(['--help', '--dryrun', 'true']);
+  refuses(result); assert.match(result.stderr, /Unknown option: --dryrun/);
+  assert.deepEqual(f.calls(), []);
+});
+
+test('CLI arguments do not replace an ignored statefile typo with a fresh default migration', t => {
+  const f = fixture(t, 'sheet-to-base'); succeeds(f.run());
+  const checkpoint = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  const created = f.read('created-records.json'); const before = f.calls().length;
+  f.args.splice(-2);
+  const result = f.run(['--statefile', path.join(f.root, 'state.json')]);
+  refuses(result); assert.match(result.stderr, /Unknown option: --statefile/);
+  assert.deepEqual(f.calls().slice(before), []); assert.deepEqual(f.read('created-records.json'), created);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), checkpoint);
+  assert(!fs.existsSync(path.join(f.root, '.migration-state')));
+});
+
+test('CLI arguments retain correctly spelled existing-record uploads', t => {
+  const f = fixture(t, 'sheet-to-base');
+  f.data.values[0][0] = 'rec-existing-fixture'; f.update();
+  succeeds(f.run(['--record-id-col', 'A']));
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  const upload = f.calls().find(c => c.args[1] === '+record-upload-attachment');
+  assert.equal(upload.args[upload.args.indexOf('--record-id') + 1], 'rec-existing-fixture');
+});
+
+test('CLI arguments retain explicit forward direction, bot identity and final option override', t => {
+  const f = fixture(t, 'sheet-to-base');
+  succeeds(f.run(['--direction', 'sheet-to-base', '--identity', 'user', '--identity', 'bot']));
+  assert.equal(f.calls().filter(c => c.args[1] === '+record-batch-create').length, 1);
+  assert.equal(f.calls().filter(c => c.args[1] === '+record-upload-attachment').length, 1);
+  assert(f.calls().every(c => c.args[c.args.indexOf('--as') + 1] === 'bot'));
+});
+
+for (const direction of ['base-to-sheet', 'reverse']) test(`CLI arguments retain ${direction} and bot identity`, t => {
+  const f = fixture(t);
+  succeeds(f.run(['--direction', direction, '--identity', 'bot']));
+  assert.equal(f.calls().filter(c => c.args[1] === '+record-download-attachment').length, 2);
+  assert.equal(f.calls().filter(c => c.args[1] === '+cells-set').length, 4);
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  assert(f.calls().every(c => c.args[c.args.indexOf('--as') + 1] === 'bot'));
+});
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`CLI arguments keep dry-run above yes in ${direction}`, t => {
+  const f = fixture(t, direction);
+  succeeds(f.run(['--dry-run', '--yes']));
+  assert.deepEqual(mutations(f.calls()), []); assert(!fs.existsSync(path.join(f.root, 'state.json')));
+});
+
+test('CLI arguments retain help without touching the configured CLI', t => {
+  const f = fixture(t);
+  const result = f.run(['--help']); succeeds(result); assert.match(result.stdout, /Usage:/);
+  assert.deepEqual(f.calls(), []); assert(!fs.existsSync(path.join(f.root, 'state.json')));
+});
+
+test('CLI arguments treat option-like text inside a value as text', t => {
+  const f = fixture(t, 'sheet-to-base');
+  succeeds(f.run(['--field-map', '{}', '--title-field', 'Title', '--title-template', 'Invoice --dryrun false {{row}}']));
+  assert.equal(f.read('created-records.json')[0].fields.Title, 'Invoice --dryrun false 2');
+});
+
+test('CLI arguments retain missing-value and positional-argument errors before CLI access', t => {
+  const f = fixture(t, 'sheet-to-base');
+  for (const [extra, message] of [[['--identity'], /Missing value for --identity/], [['unexpected'], /Unexpected argument/]]) {
+    const result = f.run(extra); refuses(result); assert.match(result.stderr, message);
+  }
+  assert.deepEqual(f.calls(), []); assert(!fs.existsSync(path.join(f.root, 'state.json')));
+});
+
 test('deleted downloaded invoice is recovered on an identical rerun', t => {
   const f = fixture(t); succeeds(f.run());
   const file = f.state().records['rec-A'].downloadedTokens['token-A'].path;

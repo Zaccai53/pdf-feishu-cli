@@ -179,6 +179,10 @@ node src/migrate-invoice-attachments.js \
 
 ## 参数参考
 
+从 0.1.14 起，未知参数会在调用 `lark-cli`、创建检查点或下载目录之前报错。例如 `--dryrun true` 不会被静默忽略后执行迁移，`--record-id-column A` 不会变成新建记录；应分别使用 `--dry-run` 和 `--record-id-col A`。参数名称和值的大小写按下表使用；`--direction` 只接受 `sheet-to-base`、`base-to-sheet` 及原有别名 `reverse`，`--identity` 只接受 `user` 或 `bot`，未知值不回落到正向迁移。
+
+正确参数的默认值、`--dry-run` 优先于 `--yes`、重复参数最后一次值生效等行为不变。值仍使用空格分隔，例如 `--identity bot`；布尔参数直接写 `--dry-run`，不带 `true`／`false`。字段映射、范围及恢复检查仍继续适用；参数校验不会核实所填远端地址是否为你预期的业务目标，也不会修正旧版本已执行的结果。
+
 | 参数 | 说明 |
 | --- | --- |
 | `--direction` | `sheet-to-base`（默认）或 `base-to-sheet` |

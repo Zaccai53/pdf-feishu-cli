@@ -51,6 +51,14 @@ Options:
 }
 
 function parseArgs(argv) {
+  const booleanOptions = new Set(["dry-run", "help", "yes"]);
+  const valueOptions = new Set([
+    "direction", "sheet-url", "spreadsheet-token", "base-url", "sheet-id",
+    "range", "header-range", "attachment-col", "base-token", "table-id",
+    "base-attachment-field", "field-map", "title-field", "title-template",
+    "record-id-col", "state-file", "download-dir", "sheet-start-row",
+    "sheet-attachment-col", "base-view-id", "identity", "temp-dir",
+  ]);
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
     const item = argv[i];
@@ -58,9 +66,12 @@ function parseArgs(argv) {
       throw new Error(`Unexpected argument: ${item}`);
     }
     const key = item.slice(2);
-    if (key === "dry-run" || key === "help" || key === "yes") {
+    if (booleanOptions.has(key)) {
       args[key] = true;
       continue;
+    }
+    if (!valueOptions.has(key)) {
+      throw new Error(`Unknown option: --${key}. Use --help for supported options.`);
     }
     const value = argv[i + 1];
     if (!value || value.startsWith("--")) {
@@ -68,6 +79,12 @@ function parseArgs(argv) {
     }
     args[key] = value;
     i += 1;
+  }
+  if (args.direction !== undefined && !["sheet-to-base", "base-to-sheet", "reverse"].includes(args.direction)) {
+    throw new Error(`Invalid --direction: ${args.direction}. Expected sheet-to-base, base-to-sheet or reverse.`);
+  }
+  if (args.identity !== undefined && !["user", "bot"].includes(args.identity)) {
+    throw new Error(`Invalid --identity: ${args.identity}. Expected user or bot.`);
   }
   return args;
 }
