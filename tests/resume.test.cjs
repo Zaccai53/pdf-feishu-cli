@@ -26,9 +26,10 @@ else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({it
 else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
 else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[['Title','Files']]:data.values}}}));
 else if(args[0]==='docs'&&args[1]==='+media-download'){
- if(data.downloadMode==='missing'){console.log('{}');process.exit(0);}
- fs.writeFileSync(path.resolve(option('--output')), data.downloadMode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
- if(data.downloadMode==='fail'){console.error('synthetic download failure');process.exit(2);}
+ const mode=data.downloadModes?.[option('--token')]||data.downloadMode;
+ if(mode==='missing'){console.log('{}');process.exit(0);}
+ fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
+ if(mode==='fail'){console.error('synthetic download failure');process.exit(2);}
  console.log('{}');
 }else if(args[0]==='base'&&args[1]==='+record-batch-create')console.log(JSON.stringify({record_id_list:['rec-created-'+log.length]}));
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
@@ -262,4 +263,50 @@ test('new-record creation still requires mapped fields or a fallback title', t =
   const result = f.run(); refuses(result);
   assert.match(result.stderr, /Creating Base records requires/);
   assert.deepEqual(mutations(f.calls()), []);
+});
+
+for (const mode of ['missing', 'empty', 'fail']) test(`forward ${mode} download cannot upload stale cache or replace prior local bytes`, t => {
+  const f = fixture(t, 'sheet-to-base');
+  const cache = path.join(f.root, 'cache');
+  fs.mkdirSync(cache);
+  const prior = path.join(cache, '2-A.pdf');
+  fs.writeFileSync(prior, 'prior local invoice; not this source attachment');
+  f.data.downloadMode = mode; f.update();
+  const result = f.run(); refuses(result);
+  assert(!f.calls().some(call => call.args[1] === '+record-upload-attachment'));
+  assert.equal(fs.readFileSync(prior, 'utf8'), 'prior local invoice; not this source attachment');
+  assert.deepEqual(f.state().rows['2'].uploadedTokens, {});
+  assert(!f.state().rows['2'].complete);
+  assert(!fs.readdirSync(cache).some(name => name.includes('.partial-')));
+});
+
+test('a valid forward download replaces stale cache only after receiving fresh bytes', t => {
+  const f = fixture(t, 'sheet-to-base');
+  const cache = path.join(f.root, 'cache');
+  fs.mkdirSync(cache);
+  fs.writeFileSync(path.join(cache, '2-A.pdf'), 'stale cache');
+  succeeds(f.run());
+  const upload = f.calls().find(call => call.args[1] === '+record-upload-attachment');
+  const file = upload.args[upload.args.indexOf('--file') + 1];
+  assert.equal(fs.readFileSync(path.resolve(upload.cwd, file), 'utf8'), pdf('token-A'));
+  assert(f.state().rows['2'].complete);
+  assert(!fs.readdirSync(cache).some(name => name.includes('.partial-')));
+});
+
+test('a failed same-name second attachment resumes without uploading the first invoice as the second', t => {
+  const f = fixture(t, 'sheet-to-base');
+  f.data.values[0][1].push({ fileToken:'token-B', name:'A.pdf' });
+  f.data.downloadModes = { 'token-B':'missing' }; f.update();
+  refuses(f.run());
+  assert.equal(f.calls().filter(call => call.args[1] === '+record-upload-attachment').length, 1);
+  assert(f.state().rows['2'].uploadedTokens['token-A']);
+  assert(!f.state().rows['2'].uploadedTokens['token-B']);
+  assert.equal(fs.readFileSync(path.join(f.root, 'cache', '2-A.pdf'), 'utf8'), pdf('token-A'));
+  delete f.data.downloadModes; f.update();
+  succeeds(f.run());
+  assert.equal(f.calls().filter(call => call.args[1] === '+record-batch-create').length, 1);
+  assert.equal(f.calls().filter(call => call.args[1] === '+record-upload-attachment').length, 2);
+  assert(f.state().rows['2'].uploadedTokens['token-B']);
+  assert(f.state().rows['2'].complete);
+  assert.equal(fs.readFileSync(path.join(f.root, 'cache', '2-A.pdf'), 'utf8'), pdf('token-B'));
 });

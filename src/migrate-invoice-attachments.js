@@ -520,19 +520,28 @@ function migrateRows(rows, args) {
         continue;
       }
       const localFile = `${row.rowNumber}-${attachment.name}`;
+      const destination = path.join(tempRoot, localFile);
+      const temporary = `.${localFile}.partial-${crypto.randomBytes(8).toString("hex")}`;
+      const temporaryPath = path.join(tempRoot, temporary);
       const progress = `${index + 1}/${row.attachments.length}`;
       console.log(`Row ${row.rowNumber} attachment ${progress}: downloading ${attachment.name}`);
-      runLark([
-        "docs",
-        "+media-download",
-        "--as",
-        args.identity,
-        "--token",
-        attachment.token,
-        "--output",
-        `./${localFile}`,
-        "--overwrite",
-      ], { cwd: tempRoot });
+      try {
+        runLark([
+          "docs",
+          "+media-download",
+          "--as",
+          args.identity,
+          "--token",
+          attachment.token,
+          "--output",
+          `./${temporary}`,
+          "--overwrite",
+        ], { cwd: tempRoot });
+        fileReceipt(temporaryPath);
+        fs.renameSync(temporaryPath, destination);
+      } finally {
+        try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
       console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
       runLark([
         "base",
