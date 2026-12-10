@@ -18,6 +18,7 @@ const fs=require('node:fs'),path=require('node:path');
 const root=process.env.MIGRATION_TEST_ROOT,args=process.argv.slice(2);
 const data=JSON.parse(fs.readFileSync(path.join(root,'input.json'),'utf8'));
 const option=name=>args[args.indexOf(name)+1];
+const schema=data.fields||[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'}];
 const log=JSON.parse(fs.readFileSync(path.join(root,'log.json'),'utf8'));
 log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
 if(args[0]==='base'&&args[1]==='+record-list'){
@@ -35,7 +36,13 @@ if(args[0]==='base'&&args[1]==='+record-list'){
 }
 else if(args[0]==='sheets'&&args[1]==='+workbook-info')console.log(JSON.stringify({ok:true,data:{sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}}));
 else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
-else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:data.fields||[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
+else if(args[0]==='base'&&args[1]==='+field-list'){
+ if(data.fieldListDenied){console.error('synthetic Base field permission denied');process.exit(2);}
+ const offset=args.includes('--offset')?Number(option('--offset')):0;
+ if(data.fieldPages){const page=data.fieldPages.shift();fs.writeFileSync(path.join(root,'input.json'),JSON.stringify(data));console.log(JSON.stringify(page));process.exit(0);}
+ const size=data.fieldPageSize||Number(option('--limit')||300);
+ console.log(JSON.stringify({ok:true,data:{fields:schema.slice(offset,offset+size),total:schema.length}}));
+}
 else if(args[0]==='sheets'&&args[1]==='+cells-get'){
  if(args.includes('--value-render-option')||option('--range').includes('!')||option('--include')!=='value'||!args.includes('--skip-hidden=false')){console.error('invalid current Sheets read flags');process.exit(2);}
  const range=option('--range'),parts=range.match(/^([A-Z]+)([0-9]+)(?::([A-Z]+)([0-9]+))?$/);
@@ -77,7 +84,7 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  if(!Array.isArray(body.create_records)||body.create_records.length!==1||body.fields||body.rows){
   console.error('batch_create requires create_records field maps');process.exit(2);
  }
- const fields={...body.create_records[0]};
+ const fields=Object.fromEntries(Object.entries(body.create_records[0]).map(([ref,value])=>{const field=schema.find(f=>(f.id||f.field_id)===ref||(f.name||f.field_name)===ref);return [field?(field.name||field.field_name):ref,value]}));
  if(Array.isArray(data.ignoredFields))for(const field of data.ignoredFields)delete fields[field.name];
  const record={record_id:'rec-created-'+log.length,fields};
  const file=path.join(root,'created-records.json');
@@ -138,7 +145,7 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
   return {
     root, args, data,
     update() { fs.writeFileSync(path.join(root, 'input.json'), JSON.stringify(data)); },
-    run(extra = [], { preload } = {}) { return spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), cli, ...args, ...extra], {
+    run(extra = [], { preload, script = cli } = {}) { return spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), script, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
     }); },
     start(extra = [], { preload } = {}) {
@@ -263,6 +270,7 @@ test('forward creation writes mapped text, zero, false and empty cells to the at
   const f=fixture(t,'sheet-to-base');
   const attachment=f.data.values[0][1];
   f.data.values=[['发票 "A"\n第二行',0,false,null,attachment]];f.update();
+  f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},...['标题','金额','已核验','备注'].map((name,i)=>({id:'fld-chinese-'+i,name,type:i===1?'number':i===2?'checkbox':'text'}))];f.update();
   succeeds(f.run(['--range','A2:E2','--attachment-col','E','--field-map','{"A":"标题","B":"金额","C":"已核验","D":"备注"}']));
   const [record]=f.read('created-records.json');
   assert.deepEqual(record.fields,{'标题':'发票 "A"\n第二行','金额':0,'已核验':false,'备注':null});
@@ -722,7 +730,7 @@ for(const scenario of [
 });
 
 test('mapping preflight preserves a Base field named __proto__',t=>{
-  const f=fixture(t,'sheet-to-base');succeeds(f.run(['--field-map','{"A":"__proto__"}']));
+  const f=fixture(t,'sheet-to-base');f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-proto',name:'__proto__',type:'text'}];f.update();succeeds(f.run(['--field-map','{"A":"__proto__"}']));
   const fields=f.read('created-records.json')[0].fields;
   assert(Object.hasOwn(fields,'__proto__'));assert.equal(fields.__proto__,'Invoice A');
 });
@@ -778,13 +786,14 @@ test('current Sheets preserves typed values and attachment rich text with physic
     [{rich_text:[{type:'attachment',attachment_token:'token-B',attachment_name:'B.pdf',text:'file'}]},{value:false},{value:0},{value:'Invoice B'}],
     [{rich_text:[{type:'attachment',attachment_token:'token-A',attachment_name:'A.pdf',text:'file'}]},{value:true},{value:42},{rich_text:[{type:'text',text:'Invoice '},{type:'link',text:'A',link:'https://example.test'}]}],
   ]);f.update();
+  f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'},{id:'fld-amount',name:'Amount',type:'number'},{id:'fld-verified',name:'Verified',type:'checkbox'}];f.update();
   const extra=['--range','tab-fixture!B5:E6','--attachment-col','E','--field-map','{"B":"Title","C":"Amount","D":"Verified"}','--identity','bot'];
   const preview=currentPreview(f.run([...extra,'--dry-run']));
   assert.deepEqual(preview.map(row=>row.row),[5,6]);
-  assert.deepEqual(preview[0].fields,{Title:'Invoice A',Amount:42,Verified:true});
-  assert.deepEqual(preview[1].fields,{Title:'Invoice B',Amount:0,Verified:false});
+  assert.deepEqual(preview[0].fields,{'fld-title':'Invoice A','fld-amount':42,'fld-verified':true});
+  assert.deepEqual(preview[1].fields,{'fld-title':'Invoice B','fld-amount':0,'fld-verified':false});
   assert.deepEqual(preview.map(row=>row.attachments[0]),[{token:'token-A',name:'A.pdf'},{token:'token-B',name:'B.pdf'}]);
-  succeeds(f.run(extra));assert.deepEqual(f.read('created-records.json').map(r=>r.fields),preview.map(r=>r.fields));
+  succeeds(f.run(extra));assert.deepEqual(f.calls().filter(c=>c.args[1]==='+record-batch-create').map(c=>JSON.parse(c.args[c.args.indexOf('--json')+1]).create_records[0]),preview.map(r=>r.fields));
   for(const call of f.calls().filter(c=>c.args[1]==='+cells-get')){
     assert.equal(call.args[call.args.indexOf('--range')+1],'B5:E6');assert.equal(call.args[call.args.indexOf('--as')+1],'bot');
   }
@@ -858,7 +867,7 @@ for(const direction of ['sheet-to-base','base-to-sheet'])test(`current Sheets ${
   const result=f.runInteractive(['--dry-run'],answers);succeeds(result);
   assert.match(result.stdout,/C: Title/);assert.match(result.stdout,/D: Files/);
   const start=result.stdout.lastIndexOf('\n['),preview=JSON.parse(result.stdout.slice(start));
-  if(direction==='sheet-to-base')assert.deepEqual(preview[0].fields,{Title:'Invoice A'});
+  if(direction==='sheet-to-base')assert.deepEqual(preview[0].fields,{'fld-title':'Invoice A'});
   else assert.deepEqual(preview[0].sheet_cells,{C:'Invoice A',D:'A.pdf'});
   assert.deepEqual(mutations(f.calls()),[]);
   assert(f.calls().some(call=>call.args[1]==='+workbook-info'));
@@ -940,4 +949,83 @@ test('Base download dry run shows the plan without downloading attachments',t=>{
 test('Base download leaves ordinary records with no attachments exportable',t=>{
   const f=fixture(t);f.data.records.forEach(record=>{record.fields.Files=[]});f.update();succeeds(f.run());
   assert.equal(baseDownloads(f).length,0);assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:'',A3:'Invoice B',B3:''});
+});
+
+const schemaFields=()=>[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'}];
+function schemaRefusal(f,extra=[],pattern=/field|metadata|writable|attachment/i) {
+  f.update();const result=f.run(extra);refuses(result);assert.match(result.stderr,pattern);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+}
+for(const scenario of [
+  {name:'name and ID target the same ordinary field',extra:['--range','A2:C2','--field-map','{"A":"Title","C":"fld-title"}']},
+  {name:'attachment ID is used as an ordinary target',extra:['--field-map','{"A":"fld-files"}']},
+  {name:'attachment ID is used as a fallback title',extra:['--title-field','fld-files']},
+  {name:'ordinary target does not exist',extra:['--field-map','{"A":"Missing"}']},
+  {name:'attachment target does not exist',extra:['--base-attachment-field','Missing']},
+  {name:'attachment target has a text type',change:fields=>{fields[0].type='text'}},
+  {name:'ordinary target is a formula',change:fields=>{fields[1].type='formula'}},
+  {name:'fallback title has a numeric type',change:fields=>{fields[1].type='number'},extra:['--title-field','Title']},
+  {name:'field name is ambiguous',change:fields=>{fields.push({id:'fld-other',name:'Title',type:'text'})}},
+  {name:'resolved field ID collides with another field name',change:fields=>{fields.push({id:'fld-other',name:'fld-title',type:'text'})}},
+])test(`Base schema rejects ${scenario.name} before migration`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fields=schemaFields();scenario.change?.(f.data.fields);schemaRefusal(f,scenario.extra||[]);
+});
+
+for(const value of ['Invoice A',null])test(`Base schema shares a mapped ID and fallback name (${value===null?'blank':'populated'})`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.values[0][0]=value;f.update();const expected=value||'发票 2';const extra=['--field-map','{"A":"fld-title"}','--title-field','Title'];
+  const preview=currentPreview(f.run([...extra,'--dry-run']));assert.deepEqual(preview[0].fields,{'fld-title':expected});
+  succeeds(f.run(extra));assert.deepEqual(f.read('created-records.json')[0].fields,{Title:expected});
+  const create=f.calls().find(call=>call.args[1]==='+record-batch-create');assert.deepEqual(JSON.parse(callOption(create,'--json')).create_records,[{'fld-title':expected}]);
+});
+
+test('Base schema accepts explicit field IDs and uploads to the bound attachment ID',t=>{
+  const f=fixture(t,'sheet-to-base');succeeds(f.run(['--base-attachment-field','fld-files','--field-map','{"A":"fld-title"}']));
+  assert.equal(callOption(uploadCalls(f)[0],'--field-id'),'fld-files');assert.deepEqual(f.read('created-records.json')[0].fields,{Title:'Invoice A'});
+});
+
+for(const shortPage of [false,true])test(`Base schema reads complete ${shortPage?'short-page':'over-300-field'} metadata`,t=>{
+  const f=fixture(t,'sheet-to-base');const count=shortPage?2:300;
+  f.data.fields=[...Array.from({length:count},(_,i)=>({id:`fld-extra-${i}`,name:`Extra ${i}`,type:'text'})),...schemaFields()];
+  if(shortPage)f.data.fieldPageSize=1;f.update();succeeds(f.run());
+  const pages=f.calls().filter(call=>call.args[1]==='+field-list');assert.deepEqual(pages.map(c=>Number(callOption(c,'--offset'))),shortPage?[0,1,2,3]:[0,300]);
+  assert(pages.every(c=>callOption(c,'--limit')==='300'));assert.equal(callOption(uploadCalls(f)[0],'--field-id'),'fld-files');
+});
+
+for(const scenario of [
+  {name:'unexpected output shape',pages:[{items:schemaFields()}]},
+  {name:'missing total',pages:[{ok:true,data:{fields:schemaFields()}}]},
+  {name:'missing field identity',pages:[{ok:true,data:{fields:[{name:'Files',type:'attachment'}],total:1}}]},
+  {name:'missing field type',pages:[{ok:true,data:{fields:[{id:'fld-files',name:'Files'}],total:1}}]},
+  {name:'truncated metadata',pages:[{ok:true,data:{fields:schemaFields(),total:2,truncated:true}}]},
+  {name:'duplicate field on a later page',pages:[{data:{fields:[schemaFields()[0]],total:2}},{data:{fields:[schemaFields()[0]],total:2}}]},
+  {name:'total changes during pagination',pages:[{data:{fields:[schemaFields()[0]],total:2}},{data:{fields:[schemaFields()[1]],total:3}}]},
+  {name:'empty unfinished page',pages:[{data:{fields:[],total:2}}]},
+  {name:'pagination contradicts the total',pages:[{data:{fields:schemaFields(),total:2,has_more:true}}]},
+])test(`Base schema refuses ${scenario.name}`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fieldPages=scenario.pages;schemaRefusal(f,[],/field metadata/i);
+});
+
+test('Base schema permission failure stops before reading invoices or creating a checkpoint',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fieldListDenied=true;schemaRefusal(f,[],/field permission denied/);
+  assert.equal(f.calls().length,1);assert.equal(f.calls()[0].args[1],'+field-list');
+});
+
+for(const change of ['ID','type','attachment ID'])test(`Base schema changed target ${change} retains the existing checkpoint`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fields=schemaFields();f.update();succeeds(f.run());
+  const before=fs.readFileSync(path.join(f.root,'state.json'),'utf8'),count=f.calls().length;
+  if(change==='ID')f.data.fields[1].id='fld-replacement';else if(change==='attachment ID')f.data.fields[0].id='fld-files-replacement';else f.data.fields[1].type='number';f.update();
+  const result=f.run();refuses(result);assert.match(result.stderr,/parameters changed|source.*changed/i);
+  assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),before);assert.deepEqual(mutations(f.calls().slice(count)),[]);
+});
+
+test('Base schema ignores unrelated field changes when resuming valid progress',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fields=[...schemaFields(),{id:'fld-unrelated',name:'Unrelated',type:'text'}];f.update();succeeds(f.run());
+  f.data.fields[2].name='Unrelated renamed';f.data.fields[2].type='number';f.update();const before=f.calls().length;
+  succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+test('Base schema existing-record uploads allow unused readonly ordinary fields',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.fields=schemaFields();f.data.fields[1].type='formula';f.data.values[0][0]='rec-existing-A';f.update();
+  succeeds(f.run(['--record-id-col','A']));assert(!f.calls().some(c=>c.args[1]==='+record-batch-create'));
+  assert.equal(callOption(uploadCalls(f)[0],'--record-id'),'rec-existing-A');
 });

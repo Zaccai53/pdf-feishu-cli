@@ -333,7 +333,7 @@ function findValues(payload, requested, { allowClipped = false } = {}) {
   }).sort((a, b) => a.rowNumber - b.rowNumber);
 }
 
-function readSheetRows(args, range, options) {
+function sheetRangeRequest(args, range) {
   const rangeInfo = parseRange(range);
   if (range.includes("!")) {
     const qualifier = range.slice(0, range.lastIndexOf("!"));
@@ -341,6 +341,11 @@ function readSheetRows(args, range, options) {
   }
   const plainRange = `${numberToCol(rangeInfo.startCol)}${rangeInfo.startRow}`
     + (rangeInfo.endCol === rangeInfo.startCol && rangeInfo.endRow === rangeInfo.startRow ? "" : `:${numberToCol(rangeInfo.endCol)}${rangeInfo.endRow}`);
+  return { rangeInfo, plainRange };
+}
+
+function readSheetRows(args, range, options) {
+  const { rangeInfo, plainRange } = sheetRangeRequest(args, range);
   const output = runLark([
     "sheets", "+cells-get", "--as", args.identity, "--sheet-id", args["sheet-id"],
     "--range", plainRange, "--include", "value", "--skip-hidden=false",
@@ -388,12 +393,70 @@ function extractTables(payload) {
   }));
 }
 
-function extractFields(payload) {
-  return collectObjects(payload, (item) => item.field_id || item.fieldId || (item.id && item.name)).map((item) => ({
-    id: item.field_id || item.fieldId || item.id,
-    name: item.field_name || item.fieldName || item.name || item.field_id || item.fieldId || item.id,
-    type: item.type || item.field_type || item.fieldType || item.ui_type || item.uiType || "",
-  }));
+// The current CLI returns one page plus total, despite the "all fields" label.
+function listBaseFields(args) {
+  const fields = [], seen = new Set();
+  let total;
+  while (true) {
+    const output = runLark(["base", "+field-list", "--as", args.identity,
+      "--base-token", args["base-token"], "--table-id", args["table-id"],
+      "--offset", String(fields.length), "--limit", "300"]);
+    const data = output?.data;
+    const bad = detail => { throw new Error(`Invalid or incomplete Base field metadata: ${detail}`); };
+    if (output?.ok === false || !data || !Array.isArray(data.fields)
+      || !Number.isSafeInteger(data.total) || data.total < 0) bad("expected data.fields and total");
+    if (data.truncated === true || data.is_truncated === true || data.complete === false) bad("truncated response");
+    if (total === undefined) total = data.total;
+    if (total !== data.total || fields.length + data.fields.length > total) bad("field total changed or does not match the page");
+    if (typeof data.has_more === "boolean" && data.has_more !== (fields.length + data.fields.length < total)) bad("pagination disagrees with total");
+    if (!data.fields.length && fields.length < total) bad("empty unfinished page");
+    for (const field of data.fields) {
+      if (!field || typeof field !== "object" || Array.isArray(field)) bad("invalid field object");
+      const id = field.id || field.field_id, name = field.name || field.field_name;
+      if (![id, name, field.type].every(value => typeof value === "string" && value.trim())) bad("missing field ID, name or type");
+      if ((field.id && field.field_id && field.id !== field.field_id) || (field.name && field.field_name && field.name !== field.field_name)) bad("conflicting field identifiers");
+      if (seen.has(id)) bad("duplicate field ID across pages");
+      seen.add(id);fields.push({ id, name, type: field.type.trim().toLowerCase() });
+    }
+    if (fields.length === total) return fields;
+  }
+}
+
+function resolveForwardFields(args, mapping) {
+  const fields = listBaseFields(args), index = new Map();
+  for (const field of fields) for (const ref of new Set([field.id, field.name])) {
+    if (!index.has(ref)) index.set(ref, new Map());
+    index.get(ref).set(field.id, field);
+  }
+  const resolve = ref => {
+    const matches = index.get(ref);
+    if (!matches?.size) throw new Error(`Base field not found: ${ref}`);
+    if (matches.size !== 1) throw new Error(`Ambiguous Base field reference: ${ref}; use a unique field reference`);
+    const field = [...matches.values()][0];
+    if (index.get(field.id).size !== 1) throw new Error(`Ambiguous Base field ID: ${field.id}`);
+    return field;
+  };
+  const attachment = resolve(args["base-attachment-field"]);
+  if (attachment.type !== "attachment") throw new Error(`Base attachment field must have type attachment: ${attachment.name}`);
+  const normalized = Object.create(null), occupied = new Map(), bindings = Object.create(null);
+  for (const [source, ref] of Object.entries(mapping)) {
+    const field = resolve(ref);
+    if (field.id === attachment.id || occupied.has(field.id)) throw new Error(`Base field mapping conflict: ${ref} resolves to an occupied field ${field.id}`);
+    if (!args["record-id-col"] && !isWritableBaseField(field)) throw new Error(`Base field is not writable: ${field.name} (${field.type})`);
+    occupied.set(field.id, source);normalized[source] = field.id;
+    bindings[source] = { id: field.id, type: field.type };
+  }
+  let title;
+  if (!args["record-id-col"] && args["title-field"]) {
+    title = resolve(args["title-field"]);
+    if (title.id === attachment.id) throw new Error("Base title field conflicts with the attachment field");
+    if (title.type !== "text") throw new Error(`Base fallback title field must have type text: ${title.name}`);
+  }
+  args.resolvedAttachmentField = attachment.id;
+  args.resolvedTitleField = title?.id;
+  args.baseFieldBindings = { attachment: { id: attachment.id, type: attachment.type }, fields: bindings,
+    title: title ? { id: title.id, type: title.type } : null };
+  return normalized;
 }
 
 function isWritableBaseField(field) {
@@ -456,7 +519,7 @@ function buildRows(values, args, rangeInfo, fieldMap) {
   const recordIdIndex = args["record-id-col"] ? sourceIndex(args["record-id-col"], rangeInfo) : null;
   const createsRecords = recordIdIndex === null;
   const mappedFields = Object.values(fieldMap);
-  const titleField = args["title-field"];
+  const titleField = args.resolvedTitleField;
   const fields = [...mappedFields];
   if (createsRecords && titleField && !fields.includes(titleField)) fields.push(titleField);
   if (createsRecords && fields.length === 0) {
@@ -594,6 +657,7 @@ function migrationScope(args) {
     parameters: Object.fromEntries(names.map(name => [name, args[name] || ""])),
     spreadsheet: args["spreadsheet-token"] || extractTokenFromUrl(args["sheet-url"], "sheet") || args["sheet-url"],
     fieldMap: args["field-map"] ? JSON.parse(args["field-map"]) : {},
+    ...(args.direction === "base-to-sheet" ? {} : { baseFieldBindings: args.baseFieldBindings }),
     downloadRoot: args.direction === "base-to-sheet" ? path.resolve(args["download-dir"] || "base-attachments-export") : null,
   };
 }
@@ -686,7 +750,7 @@ function migrateRowsLocked(rows, args, stateFile) {
           "--record-id",
           row.recordId,
           "--field-id",
-          args["base-attachment-field"],
+          args.resolvedAttachmentField,
           "--file",
           `./${uploadName}`,
         ], { allowEmpty: true, cwd: uploadDirectory });
@@ -1000,21 +1064,9 @@ async function interactiveSetup(args) {
     })), { defaultIndex: defaultTableIndex });
     args["table-id"] = table.id;
 
-    const fieldPayload = runLark([
-      "base",
-      "+field-list",
-      "--as",
-      args.identity,
-      "--base-token",
-      args["base-token"],
-      "--table-id",
-      args["table-id"],
-      "--limit",
-      "200",
-    ]);
-    const fields = extractFields(fieldPayload);
+    const fields = listBaseFields(args);
     const attachmentFields = fields.filter((field) => String(field.type).toLowerCase().includes("attachment"));
-    const attachmentChoices = (attachmentFields.length ? attachmentFields : fields).map((field) => ({
+    const attachmentChoices = attachmentFields.map((field) => ({
       label: field.name,
       detail: field.type || field.id,
       value: field.name,
@@ -1099,19 +1151,7 @@ async function reverseInteractiveSetup(args) {
     })), { defaultIndex: defaultTableIndex });
     args["table-id"] = table.id;
 
-    const fieldPayload = runLark([
-      "base",
-      "+field-list",
-      "--as",
-      args.identity,
-      "--base-token",
-      args["base-token"],
-      "--table-id",
-      args["table-id"],
-      "--limit",
-      "200",
-    ]);
-    const fields = extractFields(fieldPayload);
+    const fields = listBaseFields(args);
     const attachmentFields = fields.filter((field) => String(field.type).toLowerCase().includes("attachment"));
     args["base-attachment-field"] = await askChoice(prompter, "选择源附件字段", attachmentFields.map((field) => ({
       label: field.name,
@@ -1227,8 +1267,9 @@ async function main() {
     throw new Error("Missing --sheet-url or --spreadsheet-token");
   }
 
-  const rangeInfo = parseRange(args.range);
-  const fieldMap = validateForwardMapping(args, rangeInfo);
+  const { rangeInfo } = sheetRangeRequest(args, args.range);
+  const rawFieldMap = validateForwardMapping(args, rangeInfo);
+  const fieldMap = resolveForwardFields(args, rawFieldMap);
   const values = readSheetRows(args, args.range);
   const rows = buildRows(values, args, rangeInfo, fieldMap);
   const actionable = rows.filter((row) => row.attachments.length > 0);
