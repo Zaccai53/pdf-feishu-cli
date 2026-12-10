@@ -21,7 +21,10 @@ const option=name=>args[args.indexOf(name)+1];
 const log=JSON.parse(fs.readFileSync(path.join(root,'log.json'),'utf8'));
 log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
 if(args[0]==='base'&&args[1]==='+record-list')console.log(JSON.stringify({data:{records:data.records,has_more:false}}));
-else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:data.values}}}));
+else if(args[0]==='sheets'&&args[1]==='+info')console.log(JSON.stringify({sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}));
+else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
+else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
+else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[['Title','Files']]:data.values}}}));
 else if(args[0]==='docs'&&args[1]==='+media-download'){
  if(data.downloadMode==='missing'){console.log('{}');process.exit(0);}
  fs.writeFileSync(path.resolve(option('--output')), data.downloadMode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+option('--token')+'\\n%%EOF\\n');
@@ -41,6 +44,14 @@ else if(args[0]==='sheets'&&args[1]==='+write'){
 }else{console.error('Unexpected fake lark command');process.exit(90);}
 `;
   fs.writeFileSync(path.join(bin, 'lark-cli'), mock, { mode: 0o755 });
+  const prompter = path.join(root, 'fake-prompter.cjs');
+  fs.writeFileSync(prompter, `const answers=JSON.parse(process.env.MIGRATION_TEST_ANSWERS);
+require('node:readline').createInterface=()=>({question(prompt,callback){
+ if(!answers.length)throw Error('Unscripted prompt: '+prompt);
+ const answer=answers.shift();queueMicrotask(()=>callback(answer));
+},close(){}});
+process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted answers');process.exitCode=91;}});
+`);
   const data = {
     records: ['A', 'B'].map(id => ({ record_id: `rec-${id}`, fields: {
       Title: `Invoice ${id}`, Files: [{ file_token: `token-${id}`, name: `${id}.pdf` }],
@@ -65,6 +76,9 @@ else if(args[0]==='sheets'&&args[1]==='+write'){
     update() { fs.writeFileSync(path.join(root, 'input.json'), JSON.stringify(data)); },
     run(extra = []) { return spawnSync(process.execPath, [cli, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
+    }); },
+    runInteractive(extra = [], answers = []) { return spawnSync(process.execPath, ['--require', prompter, cli, ...args, ...extra], {
+      cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root, MIGRATION_TEST_ANSWERS:JSON.stringify(answers) }, encoding:'utf8', timeout:15000,
     }); },
     read(name) { return JSON.parse(fs.readFileSync(path.join(root, name), 'utf8')); },
     calls() { return this.read('log.json'); },
@@ -180,3 +194,27 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`${direction} d
   assert(!fs.existsSync(path.join(f.root, 'cache')));
   assert.deepEqual(mutations(f.calls()), []);
 });
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) {
+  for (const scenario of [
+    { label:'--dry-run overrides --yes', flags:['--yes', '--dry-run'], dryRun:true },
+    { label:'explicit --dry-run skips execution confirmation', flags:['--dry-run'], dryRun:true },
+    { label:'--yes still executes an authorized migration', flags:['--yes'], dryRun:false },
+    { label:'default confirmation remains preview-only', flags:[], dryRun:true, answer:'' },
+    { label:'affirmative confirmation still executes', flags:[], dryRun:false, answer:'yes' },
+  ]) test(`${direction} interactive ${scenario.label}`, t => {
+    const f = fixture(t, direction);
+    const missing = direction === 'sheet-to-base' ? '--attachment-col' : '--sheet-attachment-col';
+    f.args.splice(f.args.indexOf(missing), 2);
+    const answers = direction === 'sheet-to-base' ? ['', '', '', '', '2', '', '', '', ''] : ['', '', '', '', '', '2', ''];
+    if (Object.hasOwn(scenario, 'answer')) answers.push(scenario.answer);
+    succeeds(f.runInteractive(scenario.flags, answers));
+    if (scenario.dryRun) {
+      assert.deepEqual(mutations(f.calls()), []);
+      assert(!fs.existsSync(path.join(f.root, 'state.json')));
+    } else {
+      assert(mutations(f.calls()).some(call => ['+write', '+record-upload-attachment'].includes(call.args[1])));
+      assert(fs.existsSync(path.join(f.root, 'state.json')));
+    }
+  });
+}

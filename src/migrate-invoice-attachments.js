@@ -46,7 +46,7 @@ Options:
   --identity                         lark-cli identity: user or bot. Default: user.
   --temp-dir                         Download cache directory. Default: OS temp dir.
   --dry-run                          Read source data and print the migration plan without writes.
-  --yes                              In interactive mode, execute after the preview instead of stopping at dry-run.
+  --yes                              In interactive mode, skip execution confirmation unless --dry-run is set.
 `;
 }
 
@@ -862,7 +862,9 @@ async function interactiveSetup(args) {
       throw new Error("至少需要映射一个普通字段，或选择一个兜底标题字段来创建 Base 记录。");
     }
 
-    args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实迁移吗？默认只预览", false));
+    if (!args["dry-run"]) {
+      args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实迁移吗？默认只预览", false));
+    }
     return args;
   } finally {
     prompter.close();
@@ -983,7 +985,9 @@ async function reverseInteractiveSetup(args) {
     }
     args["field-map"] = JSON.stringify(fieldMap);
 
-    args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实反向迁移吗？默认只预览", false));
+    if (!args["dry-run"]) {
+      args["dry-run"] = !args.yes && !(await askYesNo(prompter, "现在直接执行真实反向迁移吗？默认只预览", false));
+    }
     return args;
   } finally {
     prompter.close();
