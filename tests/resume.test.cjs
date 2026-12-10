@@ -1130,3 +1130,103 @@ test('Base schema existing-record uploads allow unused readonly ordinary fields'
   succeeds(f.run(['--record-id-col','A']));assert(!f.calls().some(c=>c.args[1]==='+record-batch-create'));
   assert.equal(callOption(uploadCalls(f)[0],'--record-id'),'rec-existing-A');
 });
+
+const progressCases = [
+  ['string completion', entry => { entry.complete = 'false'; }],
+  ['object completion', entry => { entry.complete = {}; }],
+  ['complete without an upload receipt', entry => { entry.complete = true; }],
+  ['boolean upload receipt', entry => { entry.uploadedTokens['token-A'] = true; }],
+  ['receipt for a different filename', entry => { entry.uploadedTokens['token-A'] = { name: 'other.pdf', uploadedAt: new Date().toISOString() }; }],
+  ['receipt without a confirmation time', entry => { entry.uploadedTokens['token-A'] = { name: 'A.pdf' }; }],
+  ['invalid record identifier', entry => { entry.recordId = false; }],
+];
+for (const [label, corrupt] of progressCases) test(`checkpoint progress refuses forward ${label} before any migration effect`, t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload');
+  refuses(f.run()); const state = f.state(); corrupt(state.rows['2']);
+  const file = path.join(f.root, 'state.json'), text = JSON.stringify(state, null, 2); fs.writeFileSync(file, text);
+  const count = f.calls().length, result = f.run(); refuses(result);
+  assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), []);
+  assert.equal(fs.readFileSync(file, 'utf8'), text); assert(!fs.existsSync(file + '.lock'));
+});
+
+for (const [label, corrupt] of [
+  ['truthy cell marker', entry => { entry.writtenCells.B = true; }],
+  ['marker for the wrong row', entry => { entry.writtenCells.B = { row: 3, writtenAt: new Date().toISOString() }; }],
+  ['cell marker without a confirmation time', entry => { entry.writtenCells.B = { row: 2 }; }],
+  ['unknown target column', entry => { entry.writtenCells.C = { row: 2, writtenAt: new Date().toISOString() }; }],
+  ['complete without the remaining cell receipt', entry => { entry.complete = true; }],
+]) test(`checkpoint progress refuses reverse ${label} before any migration effect`, t => {
+  const f = fixture(t); fs.writeFileSync(path.join(f.root, 'fail-once'), 'B2'); refuses(f.run());
+  const state = f.state(); corrupt(state.records['rec-A']);
+  const file = path.join(f.root, 'state.json'), text = JSON.stringify(state, null, 2); fs.writeFileSync(file, text);
+  const count = f.calls().length, cells = f.read('cells.json'), result = f.run(); refuses(result);
+  assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), []); assert.deepEqual(f.read('cells.json'), cells);
+  assert.equal(fs.readFileSync(file, 'utf8'), text); assert(!fs.existsSync(file + '.lock'));
+});
+
+for (const [label, change] of [
+  ['unknown source row', state => { state.rows['99'] = state.rows['2']; }],
+  ['unplanned upload token', state => { state.rows['2'].uploadedTokens['unexpected-token'] = { name: 'other.pdf', uploadedAt: new Date().toISOString() }; }],
+  ['progress from the other direction', state => { state.records = { 'rec-elsewhere': {} }; }],
+]) test(`checkpoint progress rejects ${label} across the whole plan`, t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const state = f.state(); change(state); const text = JSON.stringify(state), file = path.join(f.root, 'state.json'); fs.writeFileSync(file, text);
+  const count = f.calls().length, result = f.run(); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), []); assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('checkpoint progress permits an explicit false completion and preserves normal partial resume', t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const state = f.state(); state.rows['2'].complete = false; fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
+  const count = f.calls().length; succeeds(f.run());
+  assert.equal(f.calls().slice(count).filter(call => call.args[1] === '+record-upload-attachment').length, 1);
+  assert(!f.calls().slice(count).some(call => call.args[1] === '+record-batch-create'));
+});
+
+test('checkpoint progress dry-run can review an invalid checkpoint without modifying it', t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const state = f.state(); state.rows['2'].complete = 'false'; const text = JSON.stringify(state), file = path.join(f.root, 'state.json'); fs.writeFileSync(file, text);
+  const count = f.calls().length; succeeds(f.run(['--dry-run'])); assert.deepEqual(mutations(f.calls().slice(count)), []);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`checkpoint progress validates a later planned entry before resuming ${direction}`, t => {
+  const f = fixture(t, direction);
+  if (direction === 'sheet-to-base') { f.data.values.push(['Invoice B', [{ fileToken: 'token-B', name: 'B.pdf' }]]); f.args[f.args.indexOf('--range') + 1] = 'A2:B3'; f.update(); }
+  fs.writeFileSync(path.join(f.root, 'fail-once'), direction === 'sheet-to-base' ? 'upload' : 'B2'); refuses(f.run());
+  const state = f.state();
+  if (direction === 'sheet-to-base') state.rows['3'] = { recordId: 'rec-later', uploadedTokens: {}, complete: 'false' };
+  else state.records['rec-B'] = { downloadedTokens: {}, writtenCells: { A: { row: 2, writtenAt: new Date().toISOString() } } };
+  const text = JSON.stringify(state), file = path.join(f.root, 'state.json'); fs.writeFileSync(file, text);
+  const count = f.calls().length, result = f.run(); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), [], 'the earlier unfinished row must remain untouched');
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('checkpoint progress cannot redirect an existing-record upload to a different ID', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.values[0][0] = 'rec-original'; f.update();
+  const options = ['--record-id-col', 'A']; fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run(options));
+  const state = f.state(); state.rows['2'].recordId = 'rec-other';
+  const file = path.join(f.root, 'state.json'), text = JSON.stringify(state); fs.writeFileSync(file, text);
+  const count = f.calls().length, result = f.run(options); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), []); assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('checkpoint progress rejects a malformed upload confirmation time', t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const state = f.state(); state.rows['2'].uploadedTokens['token-A'] = { name: 'A.pdf', uploadedAt: 'not-a-timestamp' };
+  const file = path.join(f.root, 'state.json'), text = JSON.stringify(state); fs.writeFileSync(file, text);
+  const count = f.calls().length, result = f.run(); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
+  assert.deepEqual(mutations(f.calls().slice(count)), []); assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('checkpoint progress retains repair of an unusable download hash without rewriting completed cells', t => {
+  const f = fixture(t); succeeds(f.run());
+  const state = f.state(); state.records['rec-A'].downloadedTokens['token-A'].sha256 = 'damaged';
+  fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
+  const count = f.calls().length; succeeds(f.run());
+  const effects = mutations(f.calls().slice(count)); assert.equal(effects.length, 1); assert.equal(effects[0].args[1], '+record-download-attachment');
+  assert.match(f.state().records['rec-A'].downloadedTokens['token-A'].sha256, /^[a-f0-9]{64}$/);
+});

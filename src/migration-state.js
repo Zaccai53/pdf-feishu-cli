@@ -69,6 +69,44 @@ function saveState(file, state) {
   }
 }
 
+// Progress is executable state: a truthy malformed marker must never skip work.
+function validateProgress(state, scope, plan, file) {
+  const direction = scope?.parameters?.direction;
+  if (!["sheet-to-base", "base-to-sheet"].includes(direction)) return;
+  const forward = direction === "sheet-to-base";
+  const key = forward ? "rows" : "records";
+  const other = forward ? "records" : "rows";
+  const fail = detail => { throw new Error(`Invalid resume progress (${detail}); review the migration and retained original checkpoint: ${file}`); };
+  const timestamp = value => typeof value === "string" && value.trim() && Number.isFinite(Date.parse(value));
+  if (Object.keys(state[other] || {}).length) fail(`unexpected ${other} for ${direction}`);
+  const planned = new Map(plan.map(row => [forward ? String(row.rowNumber) : row.recordId, row]));
+  for (const [id, entry] of Object.entries(state[key] || {})) {
+    const row = planned.get(id);
+    if (!row) fail(`unplanned ${key} entry ${id}`);
+    if (Object.hasOwn(entry, "complete") && typeof entry.complete !== "boolean") fail(`${id}: complete is not a boolean`);
+    const attachments = new Map(row.attachments.map(item => [item.token, item]));
+    const receipts = forward ? entry.uploadedTokens || {} : entry.downloadedTokens || {};
+    for (const token of Object.keys(receipts)) if (!attachments.has(token)) fail(`${id}: unplanned attachment receipt`);
+    if (forward) {
+      if (typeof entry.recordId !== "string" || !entry.recordId.trim()) fail(`${id}: missing record identifier`);
+      if (row.recordId && entry.recordId !== row.recordId) fail(`${id}: existing record identifier differs from the source`);
+      if (Object.hasOwn(entry, "creationIssue") && typeof entry.creationIssue !== "string") fail(`${id}: invalid partial-creation diagnostic`);
+      for (const [token, receipt] of Object.entries(receipts)) {
+        if (!isObject(receipt) || receipt.name !== attachments.get(token).name || !timestamp(receipt.uploadedAt)) fail(`${id}: invalid upload receipt`);
+      }
+      if (entry.complete === true && [...attachments.keys()].some(token => !Object.hasOwn(receipts, token))) fail(`${id}: complete row is missing an upload receipt`);
+    } else {
+      const written = entry.writtenCells || {};
+      for (const [column, receipt] of Object.entries(written)) {
+        if (!Object.hasOwn(row.sheetCells, column) || !isObject(receipt) || receipt.row !== row.sheetRow || !timestamp(receipt.writtenAt)) fail(`${id}: invalid target cell receipt ${column}`);
+      }
+      if (entry.complete === true && Object.keys(row.sheetCells).some(column => !Object.hasOwn(written, column))) fail(`${id}: complete record is missing a cell receipt`);
+      // Download receipts remain repairable: missing files or invalid hashes
+      // still trigger the existing content check and fresh download.
+    }
+  }
+}
+
 function prepareState(file, scope, plan) {
   const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
   if (!isObject(state)) throw new Error(`Invalid resume state; original file was retained: ${file}`);
@@ -100,6 +138,7 @@ function prepareState(file, scope, plan) {
       throw new Error(`Migration source or row order changed. No migration writes were performed. Review the target before using a new checkpoint: ${file}`);
     }
   }
+  validateProgress(state, scope, plan, file);
   return state;
 }
 
