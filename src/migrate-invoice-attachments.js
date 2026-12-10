@@ -181,10 +181,14 @@ function extractQueryParam(url, key) {
 
 function colToNumber(col) {
   const text = String(col).trim().toUpperCase();
-  if (/^\d+$/.test(text)) return Number(text);
-  if (!/^[A-Z]+$/.test(text)) throw new Error(`Invalid column: ${col}`);
-  let n = 0;
-  for (const ch of text) n = n * 26 + ch.charCodeAt(0) - 64;
+  let n;
+  if (/^\d+$/.test(text)) n = Number(text);
+  else {
+    if (!/^[A-Z]+$/.test(text)) throw new Error(`Invalid column: ${col}`);
+    n = 0;
+    for (const ch of text) n = n * 26 + ch.charCodeAt(0) - 64;
+  }
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`Invalid column: ${col}`);
   return n;
 }
 
@@ -203,10 +207,11 @@ function parseRange(range) {
   const clean = range.includes("!") ? range.split("!").pop() : range;
   const match = clean.match(/^([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/);
   if (!match) throw new Error(`Unsupported range: ${range}`);
-  return {
-    startCol: colToNumber(match[1]),
-    startRow: Number(match[2]),
-  };
+  const result = { startCol: colToNumber(match[1]), startRow: Number(match[2]),
+    endCol: colToNumber(match[3] || match[1]), endRow: Number(match[4] || match[2]) };
+  if (![result.startRow, result.endRow].every(row => Number.isSafeInteger(row) && row > 0)
+    || result.endCol < result.startCol || result.endRow < result.startRow) throw new Error(`Invalid source range: ${range}`);
+  return result;
 }
 
 function sourceIndex(column, rangeInfo) {
@@ -214,12 +219,69 @@ function sourceIndex(column, rangeInfo) {
   const index = /^[A-Za-z]+$/.test(String(column).trim())
     ? n - rangeInfo.startCol
     : n - 1;
-  if (index < 0) throw new Error(`Column ${column} is outside the source range`);
+  if (index < 0 || index > rangeInfo.endCol - rangeInfo.startCol) throw new Error(`Column ${column} is outside the source range`);
   return index;
 }
 
 function sourceColumnLetter(index, rangeInfo) {
   return numberToCol(rangeInfo.startCol + index);
+}
+
+function readFieldMap(raw) {
+  let mapping;
+  try { mapping = raw ? JSON.parse(raw) : {}; }
+  catch { throw new Error("Invalid --field-map JSON object"); }
+  if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("--field-map must be a JSON object");
+  for (const [source, target] of Object.entries(mapping)) {
+    if (!source.trim() || typeof target !== "string" || !target.trim()) {
+      throw new Error("--field-map must map nonempty source names to nonempty strings");
+    }
+  }
+  return mapping;
+}
+
+function validateForwardMapping(args, rangeInfo) {
+  const mapping = readFieldMap(args["field-map"]);
+  sourceIndex(args["attachment-col"], rangeInfo);
+  if (args["record-id-col"]) sourceIndex(args["record-id-col"], rangeInfo);
+  const targets = new Map();
+  for (const [source, target] of Object.entries(mapping)) {
+    sourceIndex(source, rangeInfo);
+    if (target === args["base-attachment-field"]) throw new Error(`Field mapping cannot use the attachment field: ${target}`);
+    if (targets.has(target)) throw new Error(`Field mapping conflict: ${targets.get(target)} and ${source} both target Base field ${target}`);
+    targets.set(target, source);
+  }
+  const title = args["title-field"];
+  if (title && (typeof title !== "string" || !title.trim())) throw new Error("--title-field must be a nonempty string");
+  if (!args["record-id-col"] && title && title === args["base-attachment-field"]) {
+    throw new Error(`Title field cannot use the attachment field: ${title}`);
+  }
+  return mapping;
+}
+
+function targetSheetColumn(value) {
+  if (typeof value !== "string" || !/^[A-Za-z]+$/.test(value.trim())) throw new Error(`Invalid target Sheet column: ${value}`);
+  const column = value.trim().toUpperCase();
+  colToNumber(column);
+  return column;
+}
+
+function validateReverseMapping(args) {
+  const mapping = readFieldMap(args["field-map"]);
+  const attachment = targetSheetColumn(args["sheet-attachment-col"]);
+  const targets = new Map([[attachment, "attachment list"]]);
+  const normalized = Object.create(null);
+  for (const [source, target] of Object.entries(mapping)) {
+    const column = targetSheetColumn(target);
+    if (targets.has(column)) throw new Error(`Field mapping conflict: ${targets.get(column)} and ${source} both target Sheet column ${column}`);
+    targets.set(column, source);
+    normalized[source] = column;
+  }
+  const row = String(args["sheet-start-row"] || "2").trim();
+  if (!/^\d+$/.test(row) || !Number.isSafeInteger(Number(row)) || Number(row) < 1) throw new Error(`Invalid Sheet starting row: ${row}`);
+  args["sheet-attachment-col"] = attachment;
+  args["field-map"] = JSON.stringify(normalized);
+  return normalized;
 }
 
 function findValues(payload) {
@@ -350,11 +412,10 @@ function renderTemplate(template, rowNumber) {
   return template.replace(/\{\{\s*row\s*\}\}/g, String(rowNumber));
 }
 
-function buildRows(values, args, rangeInfo) {
+function buildRows(values, args, rangeInfo, fieldMap) {
   const attachmentIndex = sourceIndex(args["attachment-col"], rangeInfo);
   const recordIdIndex = args["record-id-col"] ? sourceIndex(args["record-id-col"], rangeInfo) : null;
   const createsRecords = recordIdIndex === null;
-  const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
   const mappedFields = Object.values(fieldMap);
   const titleField = args["title-field"];
   const fields = [...mappedFields];
@@ -366,7 +427,7 @@ function buildRows(values, args, rangeInfo) {
   return values.map((row, offset) => {
     const rowNumber = rangeInfo.startRow + offset;
     const attachments = extractAttachments(row[attachmentIndex]);
-    const cells = {};
+    const cells = Object.create(null);
     for (const [srcCol, baseField] of Object.entries(fieldMap)) {
       cells[baseField] = normalizeCell(row[sourceIndex(srcCol, rangeInfo)]);
     }
@@ -704,8 +765,9 @@ function listBaseRows(args, fields) {
   return rows;
 }
 
-function buildReverseRows(baseRows, args) {
-  const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
+function buildReverseRows(baseRows, args, fieldMap) {
+  const firstRow = Number(args["sheet-start-row"] || 2);
+  if (baseRows.length && !Number.isSafeInteger(firstRow + baseRows.length - 1)) throw new Error("Sheet starting row exceeds safe row arithmetic");
   return baseRows.map((record, index) => {
     const attachments = extractAttachments(record.cells[args["base-attachment-field"]]);
     const sheetCells = {};
@@ -715,7 +777,7 @@ function buildReverseRows(baseRows, args) {
     sheetCells[args["sheet-attachment-col"]] = attachments.map((item) => item.name).join("\n");
     return {
       recordId: record.recordId,
-      sheetRow: Number(args["sheet-start-row"] || 2) + index,
+      sheetRow: firstRow + index,
       attachments,
       sheetCells,
     };
@@ -923,14 +985,15 @@ async function interactiveSetup(args) {
     args["base-attachment-field"] = await askChoice(prompter, "选择目标附件字段", attachmentChoices);
 
     const normalSourceColumns = sourceColumns.filter((item) => item.col !== args["attachment-col"]);
-    const writableFields = fields.filter(isWritableBaseField);
-    const fieldMap = {};
-    console.log("\n字段映射：每个源列选择一个 Base 字段；直接回车跳过。");
+    const writableFields = fields.filter(field => isWritableBaseField(field) && field.name !== args["base-attachment-field"]);
+    const fieldMap = Object.create(null);
+    console.log("\n字段映射：每个目标字段只分配一次；直接回车跳过。");
     for (const source of normalSourceColumns) {
-      const autoIndex = writableFields.findIndex((field) => field.name === source.header);
+      const available = writableFields.filter(field => !Object.values(fieldMap).includes(field.name));
+      const autoIndex = available.findIndex((field) => field.name === source.header);
       const choices = [
         { label: "跳过", value: "" },
-        ...writableFields.map((field) => ({
+        ...available.map((field) => ({
           label: field.name,
           detail: field.type || field.id,
           value: field.name,
@@ -1065,13 +1128,14 @@ async function reverseInteractiveSetup(args) {
     })));
 
     const normalFields = fields.filter((field) => field.name !== args["base-attachment-field"]);
-    const fieldMap = {};
-    console.log("\n字段映射：每个 Base 字段选择一个 Sheet 列；直接回车跳过。");
+    const fieldMap = Object.create(null);
+    console.log("\n字段映射：每个目标列只分配一次，附件清单列已保留；直接回车跳过。");
     for (const field of normalFields) {
-      const autoIndex = sheetColumns.findIndex((column) => column.header === field.name);
+      const available = sheetColumns.filter(column => column.col !== args["sheet-attachment-col"] && !Object.values(fieldMap).includes(column.col));
+      const autoIndex = available.findIndex((column) => column.header === field.name);
       const choices = [
         { label: "跳过", value: "" },
-        ...sheetColumns.map((column) => ({ label: column.label, value: column.col })),
+        ...available.map((column) => ({ label: column.label, value: column.col })),
       ];
       const selected = await askChoice(prompter, `Base 字段 ${field.name}`, choices, {
         defaultIndex: autoIndex >= 0 ? autoIndex + 1 : 0,
@@ -1108,10 +1172,10 @@ async function main() {
       throw new Error("Missing --sheet-url or --spreadsheet-token");
     }
     args["sheet-start-row"] ||= "2";
-    const fieldMap = args["field-map"] ? JSON.parse(args["field-map"]) : {};
+    const fieldMap = validateReverseMapping(args);
     const fields = [args["base-attachment-field"], ...Object.keys(fieldMap)];
     const baseRows = listBaseRows(args, fields);
-    const rows = buildReverseRows(baseRows, args);
+    const rows = buildReverseRows(baseRows, args, fieldMap);
     const actionable = rows.filter((row) => row.attachments.length > 0);
     console.log(`Read ${rows.length} Base records; ${actionable.length} records contain attachments.`);
     if (args["dry-run"]) {
@@ -1138,6 +1202,7 @@ async function main() {
   }
 
   const rangeInfo = parseRange(args.range);
+  const fieldMap = validateForwardMapping(args, rangeInfo);
   const readArgs = [
     "sheets",
     "+read",
@@ -1155,7 +1220,7 @@ async function main() {
 
   const sheetOutput = runLark(readArgs);
   const values = findValues(sheetOutput);
-  const rows = buildRows(values, args, rangeInfo);
+  const rows = buildRows(values, args, rangeInfo, fieldMap);
   const actionable = rows.filter((row) => row.attachments.length > 0);
 
   console.log(`Read ${rows.length} rows; ${actionable.length} rows contain attachments.`);

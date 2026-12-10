@@ -36,7 +36,7 @@ if(args[0]==='base'&&args[1]==='+record-list'){
 else if(args[0]==='sheets'&&args[1]==='+info')console.log(JSON.stringify({sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}));
 else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
 else if(args[0]==='base'&&args[1]==='+field-list')console.log(JSON.stringify({items:data.fields||[{field_id:'fld-files',field_name:'Files',type:'attachment'},{field_id:'fld-title',field_name:'Title',type:'text'}]}));
-else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[['Title','Files']]:data.values}}}));
+else if(args[0]==='sheets'&&args[1]==='+read')console.log(JSON.stringify({data:{valueRange:{values:args.includes('FormattedValue')?[data.headers||['Title','Files']]:data.values}}}));
 else if(args[0]==='docs'&&args[1]==='+media-download'){
  const mode=data.downloadModes?.[option('--token')]||data.downloadMode;
  if(mode==='missing'){console.log('{}');process.exit(0);}
@@ -657,4 +657,81 @@ test('concurrent migration invalid state is preserved and releases its lock',t=>
   const f=fixture(t);fs.writeFileSync(path.join(f.root,'state.json'),'{damaged');
   refuses(f.run());assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),'{damaged');
   assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
+});
+
+for(const scenario of [
+  {name:'two ordinary fields share a column',map:{Title:'A',Amount:'A'}},
+  {name:'ordinary field shares the attachment column',map:{Title:'B'}},
+  {name:'column aliases share the same location',map:{Title:'a',Amount:' A '}},
+  {name:'array instead of a mapping',map:[]},
+  {name:'string instead of a mapping',map:'Title'},
+  {name:'cell address instead of a column',map:{Title:'A0'}},
+  {name:'non-string column',map:{Title:0}},
+  {name:'zero starting row',map:{Title:'A'},row:'0'},
+  {name:'fractional starting row',map:{Title:'A'},row:'1.5'},
+])test(`mapping preflight rejects reverse ${scenario.name}`,t=>{
+  const f=fixture(t);f.data.records.forEach(record=>{record.fields.Amount=42});f.update();
+  const extra=['--field-map',JSON.stringify(scenario.map),...(scenario.row?['--sheet-start-row',scenario.row]:[])];
+  const result=f.run(extra);refuses(result);
+  assert.match(result.stderr,/mapping|field-map|column|starting row/i);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+for(const scenario of [
+  {name:'two columns share a Base field',map:{A:'Title',C:'Title'},range:'A2:C2'},
+  {name:'ordinary mapping uses the attachment field',map:{A:'Files'}},
+  {name:'non-string Base field',map:{A:42}},
+  {name:'source column outside the requested range',map:{C:'Title'}},
+  {name:'fallback title uses the attachment field',map:{A:'Title'},extra:['--title-field','Files']},
+])test(`mapping preflight rejects forward ${scenario.name}`,t=>{
+  const f=fixture(t,'sheet-to-base');f.data.values[0].push('另一个源字段');f.update();
+  const result=f.run(['--field-map',JSON.stringify(scenario.map),...(scenario.range?['--range',scenario.range]:[]),...(scenario.extra||[])]);
+  refuses(result);assert.match(result.stderr,/mapping|field-map|field|column|range/i);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('mapping preflight preserves a Base field named __proto__',t=>{
+  const f=fixture(t,'sheet-to-base');succeeds(f.run(['--field-map','{"A":"__proto__"}']));
+  const fields=f.read('created-records.json')[0].fields;
+  assert(Object.hasOwn(fields,'__proto__'));assert.equal(fields.__proto__,'Invoice A');
+});
+
+test('mapping preflight normalizes Sheet letters and preview matches the actual cells',t=>{
+  const f=fixture(t);const extra=['--field-map','{"Title":" a "}','--sheet-attachment-col',' b '];
+  const result=f.run([...extra,'--dry-run']);succeeds(result);
+  const preview=JSON.parse(result.stdout.slice(result.stdout.indexOf('[')));
+  assert.deepEqual(Object.keys(preview[0].sheet_cells),['A','B']);
+  assert.deepEqual(mutations(f.calls()),[]);succeeds(f.run(extra));
+  const planned=Object.fromEntries(preview.flatMap(row=>Object.entries(row.sheet_cells).map(([col,value])=>[`${col}${row.sheet_row}`,value])));
+  assert.deepEqual(f.read('cells.json'),planned);
+});
+
+test('mapping preflight allows an empty reverse ordinary-field mapping',t=>{
+  const f=fixture(t);succeeds(f.run(['--field-map','{}']));
+  assert.deepEqual(f.read('cells.json'),{B2:'A.pdf',B3:'B.pdf'});
+});
+
+test('mapping preflight allows the fallback title to share its mapped title field',t=>{
+  const f=fixture(t,'sheet-to-base');succeeds(f.run(['--title-field','Title']));
+  assert.deepEqual(f.read('created-records.json')[0].fields,{Title:'Invoice A'});
+});
+
+test('mapping preflight forward wizard omits already assigned Base fields',t=>{
+  const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--attachment-col'),2);
+  const attachment=f.data.values[0][1];f.data.headers=['Title','Other','Files'];f.data.values=[['Invoice A','Other value',attachment]];f.update();
+  const result=f.runInteractive(['--dry-run'],['','','','','3','','','','','']);succeeds(result);
+  const offered=result.stdout.split('源列 B: Other')[1].split('选择兜底标题字段')[0];
+  assert(!offered.includes('Title'),'an assigned target cannot be offered to the next source column');
+  assert.deepEqual(mutations(f.calls()),[]);
+});
+
+test('mapping preflight reverse wizard omits reserved and already assigned Sheet columns',t=>{
+  const f=fixture(t);f.args.splice(f.args.indexOf('--sheet-attachment-col'),2);
+  f.data.headers=['Title','Amount','Files'];f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},
+    {id:'fld-title',name:'Title',type:'text'},{id:'fld-amount',name:'Amount',type:'number'}];
+  f.data.records.forEach(record=>{record.fields.Amount=42});f.update();
+  const result=f.runInteractive(['--dry-run'],['','','','','','3','','']);succeeds(result);
+  const offered=result.stdout.split('Base 字段 Amount')[1].split('Read ')[0];
+  assert(!offered.includes('A: Title')&&!offered.includes('C: Files'));
+  assert.deepEqual(mutations(f.calls()),[]);
 });
