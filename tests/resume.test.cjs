@@ -21,6 +21,14 @@ const option=name=>args[args.indexOf(name)+1];
 const schema=data.fields||[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'}];
 const log=JSON.parse(fs.readFileSync(path.join(root,'log.json'),'utf8'));
 log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
+const replies=data.commandReplies||{},replyKey=args[1]+':'+(args.includes('--offset')?option('--offset'):'');
+const reply=Object.hasOwn(replies,replyKey)?replies[replyKey]:replies[args[1]];
+if(reply){
+ if(reply.stderr){console.log('synthetic operation log');console.error(JSON.stringify(reply.body));}
+ else console.log(JSON.stringify(reply.body));
+ process.exit(0);
+}
+
 if(args[0]==='base'&&args[1]==='+record-list'){
  const offset=Number(option('--offset')||0);
  if(data.emptyHasMore && offset){console.error('unexpected second request after an empty page');process.exit(2);}
@@ -1945,4 +1953,34 @@ test('existing record preflight: attachment-free rows need no identifier and val
   assert.equal(callOption(uploadCalls(f)[0], '--record-id'), 'rec-existing-B');
   const before = f.calls().length; succeeds(f.run(extra));
   assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+for (const stderr of [false,true]) test(`explicit CLI failure: a zero-exit upload rejection is not checkpointed (${stderr ? 'stderr' : 'stdout'})`, t => {
+  const f=fixture(t,'sheet-to-base');
+  f.data.commandReplies={'+record-upload-attachment':{stderr,body:{ok:false,error:{message:'synthetic upload rejected'}}}};f.update();
+  const result=f.run();refuses(result);assert.match(result.stderr,/synthetic upload rejected/);
+  const state=f.state(),recordId=state.rows['2'].recordId;
+  assert(recordId);assert.deepEqual(state.rows['2'].uploadedTokens,{});assert.notEqual(state.rows['2'].complete,true);
+  assert.equal(f.read('created-records.json').length,1);
+  delete f.data.commandReplies;f.update();const before=f.calls().length;succeeds(f.run());
+  assert.equal(f.read('created-records.json').length,1);assert.equal(f.state().rows['2'].recordId,recordId);
+  assert.equal(uploadCalls(f).length,2);assert.equal(f.state().rows['2'].complete,true);
+  assert(!f.calls().slice(before).some(c=>c.args[1]==='+record-batch-create'));
+});
+for (const later of [false,true]) test(`explicit CLI failure: ${later?'later':'first'} failed Base read cannot publish otherwise valid-looking source rows`, t => {
+  const f=fixture(t);f.data.pageSize=1;
+  const offset=later?'1':'0';
+  f.data.commandReplies={['+record-list:'+offset]:{body:{ok:false,error:{message:'synthetic read rejected'},data:{records:[f.data.records[later?1:0]],has_more:false}}}};f.update();
+  const result=f.run();refuses(result);assert.match(result.stderr,/synthetic read rejected/);
+  assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+  assert(!fs.existsSync(path.join(f.root,'downloads')));
+});
+test('explicit CLI failure: metadata rejection remains a read-only refusal',t=>{
+  const f=fixture(t,'sheet-to-base');
+  f.data.commandReplies={'+field-list':{body:{ok:false,error:{message:'synthetic field rejected'},data:{fields:[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'}],total:2}}}};f.update();
+  refuses(f.run());assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+test('explicit CLI failure: existing empty-object upload success remains resumable',t=>{
+  const f=fixture(t,'sheet-to-base');succeeds(f.run());const before=f.calls().length;succeeds(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.state().rows['2'].complete,true);
 });

@@ -155,7 +155,7 @@ function runLark(args, options = {}) {
   const stderr = result.stderr ? result.stderr.trim() : "";
   const parsed = parseJson(stdout) || parseJson(stderr);
 
-  if (result.status !== 0) {
+  if (result.status !== 0 || parsed?.ok === false) {
     const message = parsed?.error?.message || stderr || stdout || `exit ${result.status}`;
     throw new Error(`lark-cli ${args.join(" ")} failed: ${message}`);
   }
