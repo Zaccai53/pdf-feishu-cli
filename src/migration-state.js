@@ -129,6 +129,9 @@ function prepareState(file, scope, plan) {
   if (Object.hasOwn(state, "unconfirmedCreation")) {
     throw new Error(`Unconfirmed Base record creation for row ${state.unconfirmedCreation?.rowNumber ?? "unknown"}; review the target and retained checkpoint before continuing. No migration writes were performed: ${file}`);
   }
+  if (Object.hasOwn(state, "unconfirmedAttachmentUpload")) {
+    throw new Error(`Unconfirmed Base attachment upload for row ${state.unconfirmedAttachmentUpload?.rowNumber ?? "unknown"}; review the target cell and retained checkpoint before continuing. No migration writes were performed: ${file}`);
+  }
   for (const key of ["rows", "records"]) {
     if (state[key] !== undefined && !isObject(state[key])) {
       throw new Error(`Invalid resume state ${key}; original file was retained: ${file}`);

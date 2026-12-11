@@ -933,6 +933,16 @@ function migrateRowsLocked(rows, args, stateFile) {
         catch { fs.copyFileSync(temporaryPath, uploadFile, fs.constants.COPYFILE_EXCL); }
         fs.renameSync(temporaryPath, destination);
         console.log(`Row ${row.rowNumber} attachment ${progress}: uploading to record ${row.recordId}`);
+        // The CLI appends to the cell. A failure or lost local receipt must
+        // not grant permission to append the same source attachment again.
+        state.unconfirmedAttachmentUpload = {
+          rowNumber: row.rowNumber, recordId: row.recordId,
+          sourceToken: attachment.token, name: attachment.name,
+          fieldId: args.resolvedAttachmentField, ...downloaded,
+          observedAt: new Date().toISOString(),
+        };
+        state.resume.version = 2;
+        saveState(stateFile, state);
         runLark([
           "base",
           "+record-upload-attachment",
@@ -954,6 +964,8 @@ function migrateRowsLocked(rows, args, stateFile) {
           ...downloaded,
           uploadedAt: new Date().toISOString(),
         };
+        delete state.unconfirmedAttachmentUpload;
+        state.resume.version = 1;
         saveState(stateFile, state);
       } finally {
         try {

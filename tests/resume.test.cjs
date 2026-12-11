@@ -24,6 +24,7 @@ log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),J
 const replies=data.commandReplies||{},replyKey=args[1]+':'+(args.includes('--offset')?option('--offset'):'');
 const reply=Object.hasOwn(replies,replyKey)?replies[replyKey]:replies[args[1]];
 if(reply){
+ if(args[1]==='+record-upload-attachment'&&reply.body?.ok===false)fs.writeFileSync(path.join(root,'upload-no-effect.json'),JSON.stringify({callCount:log.length,recordId:option('--record-id')}));
  if(reply.stderr){console.log('synthetic operation log');console.error(JSON.stringify(reply.body));}
  else console.log(JSON.stringify(reply.body));
  process.exit(0);
@@ -127,12 +128,24 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  console.log(JSON.stringify(reply));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
+ if(data.requireUploadIntent){
+  const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8')),hold=state.unconfirmedAttachmentUpload;
+  if(state.resume.version!==2||hold?.recordId!==option('--record-id')||hold.fieldId!==option('--field-id')){console.error('upload started without a durable intent');process.exit(94);}
+  fs.writeFileSync(path.join(root,'observed-upload-intent.json'),JSON.stringify(hold));
+ }
  if(args.includes('--name')){console.error('--name is no longer supported; attachment names come from file basenames');process.exit(2);}
  const file=path.resolve(option('--file'));
  log[log.length-1].file={name:path.basename(file),content:fs.readFileSync(file,'utf8')};
  fs.writeFileSync(path.join(root,'log.json'),JSON.stringify(log));
  const fail=path.join(root,'fail-once');
- if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);console.error('synthetic upload failure');process.exit(2);}
+ if(fs.existsSync(fail)&&fs.readFileSync(fail,'utf8')==='upload'){fs.unlinkSync(fail);fs.writeFileSync(path.join(root,'upload-no-effect.json'),JSON.stringify({callCount:log.length,recordId:option('--record-id')}));console.error('synthetic upload failure');process.exit(2);}
+ const ledger=path.join(root,'appended-attachments.json'),appended=fs.existsSync(ledger)?JSON.parse(fs.readFileSync(ledger,'utf8')):[];
+ appended.push({recordId:option('--record-id'),fieldId:option('--field-id'),name:path.basename(file),fileToken:'uploaded-'+(appended.length+1)});
+ fs.writeFileSync(ledger,JSON.stringify(appended));
+ const uploadFailure=!data.uploadFailureOnIndex||appended.length===data.uploadFailureOnIndex?data.uploadFailureAfterPersist:undefined;
+ if(uploadFailure==='nonzero'){console.error('synthetic failure after append');process.exit(2);}
+ if(uploadFailure==='signal'){process.kill(process.pid,'SIGTERM');}
+ if(uploadFailure==='ok-false'){console.log(JSON.stringify({ok:false,error:{message:'synthetic failure after append'}}));process.exit(0);}
  console.log('{}');
 }
 else if(args[0]==='sheets'&&args[1]==='+cells-set'){
@@ -240,6 +253,25 @@ function legacyExportLayout(f) {
   }
   fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
   return files;
+}
+
+// This is an explicit operator-review fixture, never an automatic retry path.
+// The fake CLI proves it rejected BEFORE appending; production errors do not.
+function reviewSyntheticRejectedUpload(f, { notStarted = false } = {}) {
+  const state = f.state(), hold = state.unconfirmedAttachmentUpload;
+  assert(hold, 'review requires a held upload');
+  if (notStarted) {
+    assert.equal(uploadCalls(f).length, 0);
+    assert(!fs.existsSync(path.join(f.root, 'appended-attachments.json')));
+  } else {
+    const proof = f.read('upload-no-effect.json');
+    assert.equal(proof.recordId, hold.recordId);
+    assert.equal(f.calls()[proof.callCount - 1].args[1], '+record-upload-attachment');
+    assert.deepEqual(mutations(f.calls().slice(proof.callCount)), []);
+  }
+  delete state.unconfirmedAttachmentUpload;
+  state.resume.version = 1;
+  fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
 }
 
 for (const dimension of ['base', 'table', 'attachment field']) test(`Export paths: isolate the same record across ${dimension} sources`, t => {
@@ -647,8 +679,8 @@ test('legacy progress is retained and requires review rather than silently bindi
   assert.deepEqual(mutations(f.calls()), []);
 });
 
-test('forward partial upload reuses the created record on an unchanged retry', t => {
-  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+test('forward partial upload reuses the created record after explicit no-effect review', t => {
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run()); reviewSyntheticRejectedUpload(f);
   const recordId = f.state().rows['2'].recordId; const before = f.calls().length;
   succeeds(f.run()); assert.equal(f.state().rows['2'].recordId, recordId);
   assert(!f.calls().slice(before).some(c => c.args[1] === '+record-batch-create'));
@@ -957,11 +989,11 @@ test('current upload interface keeps same-name files separate without renaming t
   assert.deepEqual(stagedNames(f),[]);
 });
 
-test('current upload interface cleans a failed staging directory and reuses the existing record', t => {
+test('current upload interface cleans a failed staging directory and reuses the reviewed record', t => {
   const f=fixture(t,'sheet-to-base');fs.writeFileSync(path.join(f.root,'fail-once'),'upload');
   refuses(f.run());const record=f.state().rows['2'].recordId;
   assert(record);assert.deepEqual(f.state().rows['2'].uploadedTokens,{});assert.deepEqual(stagedNames(f),[]);
-  succeeds(f.run());
+  reviewSyntheticRejectedUpload(f);succeeds(f.run());
   assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
   assert.equal(f.state().rows['2'].recordId,record);
   assert.equal(uploadCalls(f).at(-1).file.content,pdf('token-A'));
@@ -1071,7 +1103,9 @@ test('concurrent migration interrupted owner leaves a lock until explicitly revi
   assert.match(blocked.stderr,/checkpoint.*in use/i);assert.deepEqual(mutations(f.calls().slice(beforeCalls)),[]);
   assert.equal(fs.readFileSync(checkpoint,'utf8'),before);
   // Only the synthetic owner was killed, before its upload call began.
-  fs.rmSync(checkpoint+'.lock',{recursive:true});succeeds(f.run());
+  fs.rmSync(checkpoint+'.lock',{recursive:true});
+  const stillHeld=f.run();refuses(stillHeld);assert.match(stillHeld.stderr,/Unconfirmed Base attachment upload/);
+  reviewSyntheticRejectedUpload(f,{notStarted:true});succeeds(f.run());
   assert.equal(f.calls().filter(call=>call.args[1]==='+record-batch-create').length,1);
   assert(f.state().rows['2'].complete);
 });
@@ -1079,7 +1113,8 @@ test('concurrent migration interrupted owner leaves a lock until explicitly revi
 test('concurrent migration ordinary upload failure releases the checkpoint',t=>{
   const f=fixture(t,'sheet-to-base');fs.writeFileSync(path.join(f.root,'fail-once'),'upload');
   refuses(f.run());assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
-  succeeds(f.run());assert(f.state().rows['2'].complete);
+  const paused=f.run();refuses(paused);assert.match(paused.stderr,/Unconfirmed Base attachment upload/);
+  reviewSyntheticRejectedUpload(f);succeeds(f.run());assert(f.state().rows['2'].complete);
 });
 
 test('concurrent migration invalid state is preserved and releases its lock',t=>{
@@ -1434,7 +1469,7 @@ const progressCases = [
 ];
 for (const [label, corrupt] of progressCases) test(`checkpoint progress refuses forward ${label} before any migration effect`, t => {
   const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload');
-  refuses(f.run()); const state = f.state(); corrupt(state.rows['2']);
+  refuses(f.run()); reviewSyntheticRejectedUpload(f); const state = f.state(); corrupt(state.rows['2']);
   const file = path.join(f.root, 'state.json'), text = JSON.stringify(state, null, 2); fs.writeFileSync(file, text);
   const count = f.calls().length, result = f.run(); refuses(result);
   assert.match(result.stderr, /Invalid resume progress/);
@@ -1463,14 +1498,14 @@ for (const [label, change] of [
   ['unplanned upload token', state => { state.rows['2'].uploadedTokens['unexpected-token'] = { name: 'other.pdf', uploadedAt: new Date().toISOString() }; }],
   ['progress from the other direction', state => { state.records = { 'rec-elsewhere': {} }; }],
 ]) test(`checkpoint progress rejects ${label} across the whole plan`, t => {
-  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run()); reviewSyntheticRejectedUpload(f);
   const state = f.state(); change(state); const text = JSON.stringify(state), file = path.join(f.root, 'state.json'); fs.writeFileSync(file, text);
   const count = f.calls().length, result = f.run(); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
   assert.deepEqual(mutations(f.calls().slice(count)), []); assert.equal(fs.readFileSync(file, 'utf8'), text);
 });
 
 test('checkpoint progress permits an explicit false completion and preserves normal partial resume', t => {
-  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run()); reviewSyntheticRejectedUpload(f);
   const state = f.state(); state.rows['2'].complete = false; fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
   const count = f.calls().length; succeeds(f.run());
   assert.equal(f.calls().slice(count).filter(call => call.args[1] === '+record-upload-attachment').length, 1);
@@ -1478,7 +1513,7 @@ test('checkpoint progress permits an explicit false completion and preserves nor
 });
 
 test('checkpoint progress dry-run can review an invalid checkpoint without modifying it', t => {
-  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run()); reviewSyntheticRejectedUpload(f);
   const state = f.state(); state.rows['2'].complete = 'false'; const text = JSON.stringify(state), file = path.join(f.root, 'state.json'); fs.writeFileSync(file, text);
   const count = f.calls().length; succeeds(f.run(['--dry-run'])); assert.deepEqual(mutations(f.calls().slice(count)), []);
   assert.equal(fs.readFileSync(file, 'utf8'), text);
@@ -1488,6 +1523,7 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`checkpoint pro
   const f = fixture(t, direction);
   if (direction === 'sheet-to-base') { f.data.values.push(['Invoice B', [{ fileToken: 'token-B', name: 'B.pdf' }]]); f.args[f.args.indexOf('--range') + 1] = 'A2:B3'; f.update(); }
   fs.writeFileSync(path.join(f.root, 'fail-once'), direction === 'sheet-to-base' ? 'upload' : 'B2'); refuses(f.run());
+  if (direction === 'sheet-to-base') reviewSyntheticRejectedUpload(f);
   const state = f.state();
   if (direction === 'sheet-to-base') state.rows['3'] = { recordId: 'rec-later', uploadedTokens: {}, complete: 'false' };
   else state.records['rec-B'] = { downloadedTokens: {}, writtenCells: { A: { row: 2, writtenAt: new Date().toISOString() } } };
@@ -1499,7 +1535,7 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`checkpoint pro
 
 test('checkpoint progress cannot redirect an existing-record upload to a different ID', t => {
   const f = fixture(t, 'sheet-to-base'); f.data.values[0][0] = 'rec-original'; f.update();
-  const options = ['--record-id-col', 'A']; fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run(options));
+  const options = ['--record-id-col', 'A']; fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run(options)); reviewSyntheticRejectedUpload(f);
   const state = f.state(); state.rows['2'].recordId = 'rec-other';
   const file = path.join(f.root, 'state.json'), text = JSON.stringify(state); fs.writeFileSync(file, text);
   const count = f.calls().length, result = f.run(options); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
@@ -1507,7 +1543,7 @@ test('checkpoint progress cannot redirect an existing-record upload to a differe
 });
 
 test('checkpoint progress rejects a malformed upload confirmation time', t => {
-  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run());
+  const f = fixture(t, 'sheet-to-base'); fs.writeFileSync(path.join(f.root, 'fail-once'), 'upload'); refuses(f.run()); reviewSyntheticRejectedUpload(f);
   const state = f.state(); state.rows['2'].uploadedTokens['token-A'] = { name: 'A.pdf', uploadedAt: 'not-a-timestamp' };
   const file = path.join(f.root, 'state.json'), text = JSON.stringify(state); fs.writeFileSync(file, text);
   const count = f.calls().length, result = f.run(); refuses(result); assert.match(result.stderr, /Invalid resume progress/);
@@ -1985,7 +2021,7 @@ for (const stderr of [false,true]) test(`explicit CLI failure: a zero-exit uploa
   const state=f.state(),recordId=state.rows['2'].recordId;
   assert(recordId);assert.deepEqual(state.rows['2'].uploadedTokens,{});assert.notEqual(state.rows['2'].complete,true);
   assert.equal(f.read('created-records.json').length,1);
-  delete f.data.commandReplies;f.update();const before=f.calls().length;succeeds(f.run());
+  reviewSyntheticRejectedUpload(f);delete f.data.commandReplies;f.update();const before=f.calls().length;succeeds(f.run());
   assert.equal(f.read('created-records.json').length,1);assert.equal(f.state().rows['2'].recordId,recordId);
   assert.equal(uploadCalls(f).length,2);assert.equal(f.state().rows['2'].complete,true);
   assert(!f.calls().slice(before).some(c=>c.args[1]==='+record-batch-create'));
@@ -2164,4 +2200,90 @@ test('Creation intent: existing target IDs never need an external creation hold'
   assert.equal(f.state().rows['2'].recordId, 'rec-existing');
   assert.equal(f.state().rows['2'].complete, true);
   assert.equal(f.state().resume.version, 1);
+});
+
+for (const failure of ['nonzero', 'signal', 'ok-false']) test(`Upload intent: ${failure} after append cannot append the source twice`, t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.uploadFailureAfterPersist = failure; f.update();
+  refuses(f.run());
+  assert.equal(f.read('appended-attachments.json').length, 1);
+  const held = f.state(); assert.equal(held.resume.version, 2);
+  assert.equal(held.unconfirmedAttachmentUpload.sourceToken, 'token-A');
+  assert.equal(held.unconfirmedAttachmentUpload.recordId, held.rows['2'].recordId);
+  assert.deepEqual(held.rows['2'].uploadedTokens, {});
+  const before = f.calls().length, bytes = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  const retry = f.run(); refuses(retry); assert.match(retry.stderr, /Unconfirmed Base attachment upload/);
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(f.read('appended-attachments.json').length, 1);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), bytes);
+});
+
+test('Upload intent: child observes its durable intent and normal completion clears it', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.requireUploadIntent = true; f.update();
+  succeeds(f.run());
+  const observed = f.read('observed-upload-intent.json');
+  assert.equal(observed.sourceToken, 'token-A'); assert.equal(observed.fieldId, 'fld-files');
+  assert.equal(observed.size, Buffer.byteLength(pdf('token-A'))); assert.match(observed.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(f.state().resume.version, 1); assert(!Object.hasOwn(f.state(), 'unconfirmedAttachmentUpload'));
+  assert(f.state().rows['2'].uploadedTokens['token-A']);
+  const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+function uploadStateSavePreload(f, phase, gated = false) {
+  const preload = path.join(f.root, `upload-${phase}.cjs`), ready = path.join(f.root, 'upload-save-ready');
+  const target = path.join(fs.realpathSync(f.root), 'state.json');
+  const action = gated ? `fs.writeFileSync(${JSON.stringify(ready)},'ready');while(true)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);` : `throw new Error('synthetic upload ${phase} save failure');`;
+  fs.writeFileSync(preload, `const fs=require('node:fs'),path=require('node:path'),rename=fs.renameSync;
+fs.renameSync=function(from,to){if(path.resolve(to)===${JSON.stringify(target)}){
+ const state=JSON.parse(fs.readFileSync(from,'utf8'));
+ const matches=${phase === 'intent' ? "Object.hasOwn(state,'unconfirmedAttachmentUpload')" : "!Object.hasOwn(state,'unconfirmedAttachmentUpload')&&Boolean(state.rows?.['2']?.uploadedTokens?.['token-A'])"};
+ if(matches){${action}}
+}return rename.apply(this,arguments)};`);
+  return { preload, ready };
+}
+
+test('Upload intent: failed intent save prevents upload and keeps confirmed record reusable', t => {
+  const f = fixture(t, 'sheet-to-base'), gate = uploadStateSavePreload(f, 'intent');
+  refuses(f.run([], { preload: gate.preload }));
+  assert.equal(uploadCalls(f).length, 0); assert(!fs.existsSync(path.join(f.root, 'appended-attachments.json')));
+  const recordId = f.state().rows['2'].recordId;
+  assert.equal(f.state().resume.version, 1); assert(!Object.hasOwn(f.state(), 'unconfirmedAttachmentUpload'));
+  succeeds(f.run()); assert.equal(f.state().rows['2'].recordId, recordId);
+  assert.equal(f.read('created-records.json').length, 1); assert.equal(f.read('appended-attachments.json').length, 1);
+});
+
+test('Upload intent: failed receipt save leaves its prior durable hold intact', t => {
+  const f = fixture(t, 'sheet-to-base'), gate = uploadStateSavePreload(f, 'receipt');
+  refuses(f.run([], { preload: gate.preload }));
+  assert.equal(f.read('appended-attachments.json').length, 1); assert.equal(f.state().resume.version, 2);
+  assert.equal(f.state().unconfirmedAttachmentUpload.sourceToken, 'token-A');
+  assert(!f.state().rows['2'].uploadedTokens['token-A']);
+  const before = f.calls().length; refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(f.read('appended-attachments.json').length, 1);
+});
+
+test('Upload intent: terminated parent after append remains held after stale-lock review', async t => {
+  const f = fixture(t, 'sheet-to-base'), gate = uploadStateSavePreload(f, 'receipt', true), running = f.start([], { preload: gate.preload });
+  try { await waitForFile(gate.ready); } finally { running.child.kill('SIGKILL'); await running.done; }
+  assert.equal(f.read('appended-attachments.json').length, 1); assert.equal(f.state().resume.version, 2);
+  fs.rmSync(path.join(f.root, 'state.json.lock'), { recursive: true });
+  const before = f.calls().length; const retry = f.run(); refuses(retry); assert.match(retry.stderr, /Unconfirmed Base attachment upload/);
+  assert.deepEqual(mutations(f.calls().slice(before)), []); assert.equal(f.read('appended-attachments.json').length, 1);
+});
+
+test('Upload intent: existing-record mode still protects non-idempotent attachment append', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.values[0].push('rec-existing'); f.data.requireUploadIntent = true; f.update();
+  succeeds(f.run(['--record-id-col', 'C', '--range', 'A2:C2']));
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  assert.equal(f.read('observed-upload-intent.json').recordId, 'rec-existing');
+  assert.equal(f.state().resume.version, 1); assert(!Object.hasOwn(f.state(), 'unconfirmedAttachmentUpload'));
+});
+
+test('Upload intent: a later unknown append preserves earlier confirmed attachment progress', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.values[0][1].push({ fileToken: 'token-B', name: 'B.pdf' });
+  f.data.uploadFailureAfterPersist = 'nonzero'; f.data.uploadFailureOnIndex = 2; f.update();
+  refuses(f.run()); const state = f.state();
+  assert(state.rows['2'].uploadedTokens['token-A']); assert(!state.rows['2'].uploadedTokens['token-B']);
+  assert.equal(state.unconfirmedAttachmentUpload.sourceToken, 'token-B');
+  const before = f.calls().length; refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(f.read('appended-attachments.json').length, 2); assert.equal(f.read('created-records.json').length, 1);
 });
