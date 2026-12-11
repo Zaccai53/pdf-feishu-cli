@@ -691,9 +691,9 @@ function valueToSheetText(value) {
     return value.map(valueToSheetText).filter((item) => item !== "").join(", ");
   }
   if (typeof value === "object") {
-    if (value.text) return String(value.text);
-    if (value.name) return String(value.name);
-    if (value.value) return valueToSheetText(value.value);
+    if (Object.hasOwn(value, "text") && value.text != null && value.text !== "") return String(value.text);
+    if (Object.hasOwn(value, "name") && value.name != null && value.name !== "") return String(value.name);
+    if (Object.hasOwn(value, "value")) return valueToSheetText(value.value);
     return JSON.stringify(value);
   }
   return String(value);

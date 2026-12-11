@@ -2373,3 +2373,48 @@ test('Command timeout: reverse cell timeout does not checkpoint an unverified wr
  assert.equal(f.calls().filter(call=>call.args[1]==='+cells-set'&&call.args[call.args.indexOf('--range')+1]==='A2').length,2);
  assert.equal(f.calls().filter(call=>call.args[1]==='+record-download-attachment'&&call.args[call.args.indexOf('--record-id')+1]==='rec-A').length,1);
 });
+
+const wrappedValueCases = [
+ ['value zero',{value:0},0],['value false',{value:false},false],
+ ['value null',{value:null},''],['value empty',{value:''},''],
+ ['nested false',{value:{value:false}},false],
+ ['text zero',{text:0},'0'],['text false',{text:false},'false'],
+ ['name zero',{name:0},'0'],['name false',{name:false},'false'],
+ ['array wrappers',[{value:0},{text:false},{name:0}],'0, false, 0'],
+ ['bare zero',0,0],['bare false',false,false],
+ ['text priority',{text:'显示文字',value:false},'显示文字'],
+ ['empty text falls back to name',{text:'',name:'名称',value:0},'名称'],
+ ['unknown metadata',{custom:0},'{"custom":0}'],
+];
+for(const format of ['records','matrix'])for(const [name,value,expected]of wrappedValueCases)test(`Wrapped values: ${format} ${name} preview and actual cell agree`,t=>{
+ const f=fixture(t);f.data.listFormat=format;f.data.records[0].fields.Title=value;f.update();
+ const preview=f.run(['--dry-run']);succeeds(preview);
+ const plan=JSON.parse(preview.stdout.slice(preview.stdout.indexOf('[')));
+ assert.equal(plan[0].sheet_cells.A,expected);assert.deepEqual(mutations(f.calls()),[]);
+ succeeds(f.run());assert.equal(f.read('cells.json').A2,expected);
+ assert.equal(f.state().records['rec-A'].complete,true);
+});
+
+function legacyWrappedCli(f){
+ let source=fs.readFileSync(cli,'utf8');
+ for(const key of ['text','name'])source=source.replace(`if (Object.hasOwn(value, "${key}") && value.${key} != null && value.${key} !== "")`, `if (value.${key})`);
+ source=source.replace('if (Object.hasOwn(value, "value"))','if (value.value)');
+ assert(source.includes('if (value.text)')&&source.includes('if (value.name)')&&source.includes('if (value.value)'));
+ const file=path.join(f.root,'legacy-cli.js');fs.writeFileSync(file,source);
+ fs.copyFileSync(path.join(path.dirname(cli),'migration-state.js'),path.join(f.root,'migration-state.js'));
+ return file;
+}
+for(const [format,value]of [['records',{value:0}],['matrix',{text:false}]])test(`Wrapped values: ${format} a changed legacy plan refuses resume without overwriting cells or receipts`,t=>{
+ const f=fixture(t);f.data.listFormat=format;f.data.records[0].fields.Title=value;f.update();
+ succeeds(f.run([],{script:legacyWrappedCli(f)}));const beforeCalls=f.calls().length;
+ const state=fs.readFileSync(path.join(f.root,'state.json'),'utf8'),cells=fs.readFileSync(path.join(f.root,'cells.json'),'utf8');
+ const downloads=Object.values(f.state().records).flatMap(record=>Object.values(record.downloadedTokens)).map(receipt=>[receipt.path,fs.readFileSync(receipt.path)]);
+ const result=f.run();refuses(result);assert.match(result.stderr,/source or row order changed/);
+ assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),state);assert.equal(fs.readFileSync(path.join(f.root,'cells.json'),'utf8'),cells);
+ assert.deepEqual(mutations(f.calls().slice(beforeCalls)),[]);
+ for(const [file,bytes]of downloads)assert.deepEqual(fs.readFileSync(file),bytes);
+});
+for(const value of [0,{value:7}])test(`Wrapped values: unchanged legacy ${JSON.stringify(value)} keeps its completed checkpoint`,t=>{
+ const f=fixture(t);f.data.records[0].fields.Title=value;f.update();succeeds(f.run([],{script:legacyWrappedCli(f)}));
+ const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
