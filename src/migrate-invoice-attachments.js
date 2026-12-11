@@ -754,6 +754,13 @@ function checkpointPlan(rows) {
   return rows.map(row => ({ ...row, attachments: row.attachments.map(({ token, name }) => ({ token, name })) }));
 }
 
+// External identifiers are data keys. Rebuild parsed JSON tables without a
+// prototype so inherited methods cannot masquerade as receipts, and an own
+// __proto__ entry remains ordinary enumerable data when saved again.
+function resumeDictionary(value) {
+  return Object.assign(Object.create(null), value);
+}
+
 function validateUploadedSizes(rows, state, stateFile) {
   for (const row of rows) {
     const uploaded = state.rows?.[String(row.rowNumber)]?.uploadedTokens || {};
@@ -779,7 +786,7 @@ function migrateRowsLocked(rows, args, stateFile) {
   const plan = rows.filter(row => row.attachments.length).map(({ rowNumber, cells, attachments, recordId }) => ({ rowNumber, cells, attachments, recordId }));
   const state = prepareState(stateFile, migrationScope(args), checkpointPlan(plan));
   validateUploadedSizes(plan, state, stateFile);
-  state.rows ||= {};
+  state.rows = resumeDictionary(state.rows);
   const tempRoot = path.resolve(args["temp-dir"] || fs.mkdtempSync(path.join(os.tmpdir(), "feishu-invoices-")));
   fs.mkdirSync(tempRoot, { recursive: true });
 
@@ -789,7 +796,7 @@ function migrateRowsLocked(rows, args, stateFile) {
     if (!row.attachments.length) continue;
     const rowKey = String(row.rowNumber);
     const rowState = Object.hasOwn(state.rows, rowKey) ? state.rows[rowKey] : { uploadedTokens: {} };
-    rowState.uploadedTokens ||= {};
+    rowState.uploadedTokens = resumeDictionary(rowState.uploadedTokens);
     requireCompleteCreation(rowState, row.rowNumber, stateFile);
 
     if (rowState.complete) {
@@ -1088,14 +1095,14 @@ function migrateReverseRows(rows, args) {
 function migrateReverseRowsLocked(rows, args, stateFile) {
   const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
   const state = prepareState(stateFile, migrationScope(args), checkpointPlan(rows));
-  state.records ||= {};
+  state.records = resumeDictionary(state.records);
   fs.mkdirSync(downloadRoot, { recursive: true });
   console.log(`Resume state: ${stateFile}`);
   console.log(`Attachment files: ${downloadRoot}`);
 
   for (const row of rows) {
     const recordState = Object.hasOwn(state.records, row.recordId) ? state.records[row.recordId] : { downloadedTokens: {}, writtenCells: {} };
-    recordState.downloadedTokens ||= {};
+    recordState.downloadedTokens = resumeDictionary(recordState.downloadedTokens);
     recordState.writtenCells ||= {};
     const recordDir = path.join(downloadRoot, reverseRecordDirectory(args, row.recordId));
     const legacyName = sanitizeName(row.recordId);

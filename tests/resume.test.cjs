@@ -1814,3 +1814,84 @@ test('Source bytes: a failed reverse replacement retains old bytes and checkpoin
   assert.equal(fs.readFileSync(f.state().records['rec-A'].downloadedTokens['token-A'].path, 'utf8'), full);
   assert.equal(f.calls().slice(offset).filter(c => c.args[1] === '+cells-set').length, 0);
 });
+
+// Receipt dictionary regression cases.
+function identifierSource(f, { token = 'token-A', record = 'rec-A', size = false } = {}) {
+  if (f.data.direction === 'sheet-to-base') {
+    f.data.values[0][1][0].fileToken = token;
+    if (size) f.data.values[0][1][0].size = Buffer.byteLength(pdf(token));
+  } else {
+    f.data.records = f.data.records.slice(0, 1);
+    f.data.records[0].record_id = record;
+    f.data.records[0].fields.Files[0].file_token = token;
+  }
+  f.update();
+}
+function noRepeatedIdentifierWork(f) {
+  const offset = f.calls().length; succeeds(f.run());
+  assert.deepEqual(mutations(f.calls().slice(offset)), []);
+}
+
+for (const token of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+  test(`Receipt keys: forward ${token} is uploaded before completion and resumes once`, t => {
+    const f = fixture(t, 'sheet-to-base'); identifierSource(f, { token }); succeeds(f.run());
+    assert.equal(f.calls().filter(c => c.args[1] === '+media-download').length, 1);
+    assert.equal(f.calls().filter(c => c.args[1] === '+record-upload-attachment').length, 1);
+    const row = f.state().rows['2']; assert.equal(row.complete, true);
+    assert.equal(Object.hasOwn(row.uploadedTokens, token), true);
+    assert.equal(row.uploadedTokens[token].size, Buffer.byteLength(pdf(token)));
+    noRepeatedIdentifierWork(f);
+  });
+  test(`Receipt keys: a denied forward ${token} download cannot be reported complete`, t => {
+    const f = fixture(t, 'sheet-to-base'); identifierSource(f, { token }); f.data.downloadMode = 'denied'; f.update();
+    const result = f.run(); refuses(result); assert.match(result.stderr, /permission denied/);
+    assert.equal(f.calls().filter(c => c.args[1] === '+media-download').length, 1);
+    assert.equal(f.calls().filter(c => c.args[1] === '+record-upload-attachment').length, 0);
+    assert.notEqual(f.state().rows['2'].complete, true);
+    assert.equal(Object.hasOwn(f.state().rows['2'].uploadedTokens, token), false);
+  });
+  test(`Receipt keys: reverse ${token} has an own JSON receipt and no repeated transfer`, t => {
+    const f = fixture(t); identifierSource(f, { token }); succeeds(f.run());
+    const row = f.state().records['rec-A']; assert.equal(Object.hasOwn(row.downloadedTokens, token), true);
+    assert.equal(fs.readFileSync(row.downloadedTokens[token].path, 'utf8'), pdf(token));
+    noRepeatedIdentifierWork(f);
+  });
+}
+for (const record of ['constructor', 'toString', '__proto__']) {
+  test(`Receipt keys: reverse record ${record} survives JSON and avoids repeated cell writes`, t => {
+    const f = fixture(t); identifierSource(f, { record }); succeeds(f.run());
+    const state = f.state(); assert.equal(Object.hasOwn(state.records, record), true);
+    assert.equal(state.records[record].complete, true);
+    assert.equal(Object.hasOwn(state.records[record].downloadedTokens, 'token-A'), true);
+    noRepeatedIdentifierWork(f);
+  });
+}
+test('Receipt keys: a reverse record and its attachment can both be named __proto__', t => {
+  const f = fixture(t); identifierSource(f, { token: '__proto__', record: '__proto__' }); succeeds(f.run());
+  const state = f.state(); assert.equal(Object.hasOwn(state.records, '__proto__'), true);
+  assert.equal(Object.hasOwn(state.records.__proto__.downloadedTokens, '__proto__'), true);
+  assert.equal(state.records.__proto__.complete, true); noRepeatedIdentifierWork(f);
+});
+for (const token of ['constructor', 'toString', '__proto__']) {
+  test(`Receipt keys: a valid existing own ${token} upload receipt is retained`, t => {
+    const f = fixture(t, 'sheet-to-base'); identifierSource(f, { token, size: true }); succeeds(f.run());
+    const state = f.state(), receipt = {
+      name: 'A.pdf', uploadedAt: new Date().toISOString(), size: Buffer.byteLength(pdf(token)),
+      sha256: require('node:crypto').createHash('sha256').update(pdf(token)).digest('hex'),
+    };
+    Object.defineProperty(state.rows['2'].uploadedTokens, token, { value: receipt, enumerable: true, configurable: true, writable: true });
+    state.futureMetadata = { retained: 'synthetic user metadata' };
+    const file = path.join(f.root, 'state.json'); fs.writeFileSync(file, JSON.stringify(state));
+    const before = fs.readFileSync(file); f.data.downloadMode = 'denied'; f.update(); noRepeatedIdentifierWork(f);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(f.state().futureMetadata.retained, 'synthetic user metadata');
+  });
+}
+test('Receipt keys: an old completed row with a lost upload receipt is retained for review', t => {
+  const f = fixture(t, 'sheet-to-base'); identifierSource(f, { token: '__proto__' }); succeeds(f.run());
+  const state = f.state(); state.rows['2'].uploadedTokens = {}; state.rows['2'].complete = true;
+  const file = path.join(f.root, 'state.json'); fs.writeFileSync(file, JSON.stringify(state));
+  const before = fs.readFileSync(file), offset = f.calls().length, result = f.run(); refuses(result);
+  assert.match(result.stderr, /Invalid resume progress/); assert.deepEqual(fs.readFileSync(file), before);
+  assert.deepEqual(mutations(f.calls().slice(offset)), []);
+});
