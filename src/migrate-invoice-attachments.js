@@ -515,7 +515,7 @@ function isWritableBaseField(field) {
 
 function extractAttachments(value, { richText, label = "selected attachment cell", sheet = false } = {}) {
   const found = [];
-  const seen = new Set();
+  const seen = new Map();
   const tokenKeys = new Set(["file_token", "fileToken", "token", "fileTokenId", "attachment_token"]);
   const nameKeys = new Set(["name", "file_name", "fileName", "title", "text", "attachment_name"]);
   const wrappers = new Set(["attachments", "attachment", "files", "file", "items", "data", "value", "rich_text", "content"]);
@@ -523,10 +523,19 @@ function extractAttachments(value, { richText, label = "selected attachment cell
   const fail = detail => { throw new Error(`Invalid attachment data at ${label}: ${detail}; no migration writes were performed`); };
   let displayText = false;
 
-  function add(token, name) {
-    if (seen.has(token)) return 1;
-    seen.add(token);
-    found.push({ token, name: sanitizeName(name || `${token}.pdf`) });
+  function add(token, name, size) {
+    const existing = seen.get(token);
+    if (existing) {
+      if (size !== undefined) {
+        if (existing.size !== undefined && existing.size !== size) fail("attachment size declarations disagree");
+        existing.size = size;
+      }
+      return 1;
+    }
+    const attachment = { token, name: sanitizeName(name || `${token}.pdf`) };
+    if (size !== undefined) attachment.size = size;
+    seen.set(token, attachment);
+    found.push(attachment);
     return 1;
   }
 
@@ -551,7 +560,9 @@ function extractAttachments(value, { richText, label = "selected attachment cell
         if (new Set(tokens).size !== 1) fail("attachment token aliases disagree");
         const name = node.attachment_name || node.name || node.file_name || node.fileName || node.title || node.text;
         if (name && (typeof name !== "string" || name.includes("\0"))) fail("attachment filename is not usable");
-        return add(tokens[0], name);
+        const size = Object.hasOwn(node, "size") && node.size != null ? node.size : undefined;
+        if (size !== undefined && (!Number.isSafeInteger(size) || size < 0)) fail("attachment size must be a nonnegative safe integer");
+        return add(tokens[0], name, size);
       }
       // Sheets can return display-only text beside typed file segments. It
       // cannot establish an empty attachment cell on its own.
@@ -736,6 +747,29 @@ function migrationScope(args) {
   };
 }
 
+// Size is validation metadata, not a change to the attachment identity. Keep
+// existing checkpoints bound to their original token/name plan and compare
+// explicit sizes with byte evidence before trusting any completed transfer.
+function checkpointPlan(rows) {
+  return rows.map(row => ({ ...row, attachments: row.attachments.map(({ token, name }) => ({ token, name })) }));
+}
+
+function validateUploadedSizes(rows, state, stateFile) {
+  for (const row of rows) {
+    const uploaded = state.rows?.[String(row.rowNumber)]?.uploadedTokens || {};
+    for (const attachment of row.attachments) {
+      if (attachment.size === undefined || !Object.hasOwn(uploaded, attachment.token)) continue;
+      const saved = uploaded[attachment.token];
+      if (!Number.isSafeInteger(saved.size) || !/^[a-f0-9]{64}$/.test(saved.sha256 || "")) {
+        throw new Error(`Cannot verify previously uploaded bytes for row ${row.rowNumber}, attachment ${attachment.name}. Review the target and retained checkpoint before continuing; no attachments were uploaded again: ${stateFile}`);
+      }
+      if (saved.size !== attachment.size) {
+        throw new Error(`Confirmed upload size differs from the source at row ${row.rowNumber}, attachment ${attachment.name}. Review the target and retained checkpoint; no attachments were uploaded again: ${stateFile}`);
+      }
+    }
+  }
+}
+
 function migrateRows(rows, args) {
   const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
   return withStateLock(stateFile, () => migrateRowsLocked(rows, args, stateFile));
@@ -743,7 +777,8 @@ function migrateRows(rows, args) {
 
 function migrateRowsLocked(rows, args, stateFile) {
   const plan = rows.filter(row => row.attachments.length).map(({ rowNumber, cells, attachments, recordId }) => ({ rowNumber, cells, attachments, recordId }));
-  const state = prepareState(stateFile, migrationScope(args), plan);
+  const state = prepareState(stateFile, migrationScope(args), checkpointPlan(plan));
+  validateUploadedSizes(plan, state, stateFile);
   state.rows ||= {};
   const tempRoot = path.resolve(args["temp-dir"] || fs.mkdtempSync(path.join(os.tmpdir(), "feishu-invoices-")));
   fs.mkdirSync(tempRoot, { recursive: true });
@@ -800,7 +835,7 @@ function migrateRowsLocked(rows, args, stateFile) {
           `./${temporary}`,
           "--overwrite",
         ], { cwd: tempRoot });
-        fileReceipt(temporaryPath);
+        const downloaded = fileReceipt(temporaryPath, attachment.size);
         // Link from this process's unique download before publishing the shared
         // cache name, which another independent migration may replace.
         uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
@@ -830,6 +865,7 @@ function migrateRowsLocked(rows, args, stateFile) {
         ], { allowEmpty: true, cwd: uploadDirectory });
         rowState.uploadedTokens[attachment.token] = {
           name: attachment.name,
+          ...downloaded,
           uploadedAt: new Date().toISOString(),
         };
         saveState(stateFile, state);
@@ -1051,7 +1087,7 @@ function migrateReverseRows(rows, args) {
 
 function migrateReverseRowsLocked(rows, args, stateFile) {
   const downloadRoot = path.resolve(args["download-dir"] || path.join(process.cwd(), "base-attachments-export"));
-  const state = prepareState(stateFile, migrationScope(args), rows);
+  const state = prepareState(stateFile, migrationScope(args), checkpointPlan(rows));
   state.records ||= {};
   fs.mkdirSync(downloadRoot, { recursive: true });
   console.log(`Resume state: ${stateFile}`);
@@ -1071,7 +1107,7 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       const localFile = `${index + 1}-${attachment.name}`;
       const destination = path.join(recordDir, localFile);
       const saved = recordState.downloadedTokens[attachment.token];
-      if (downloadIsCurrent(saved, destination)) {
+      if (downloadIsCurrent(saved, destination, attachment.size)) {
         console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: already downloaded, skipping`);
         continue;
       }
@@ -1082,10 +1118,10 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       let reused = false;
       try {
         const legacy = legacyDir ? path.join(legacyDir, localFile) : null;
-        if (legacy && downloadIsCurrent(saved, legacy)) {
+        if (legacy && downloadIsCurrent(saved, legacy, attachment.size)) {
           console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: copying verified legacy download ${attachment.name}`);
           fs.copyFileSync(legacy, temporaryPath, fs.constants.COPYFILE_EXCL);
-          receipt = fileReceipt(temporaryPath);
+          receipt = fileReceipt(temporaryPath, attachment.size);
           reused = receipt.size === saved.size && receipt.sha256 === saved.sha256;
           // An older process may replace the legacy path between validation
           // and copying. Only the verified copy can become the new receipt.
@@ -1110,7 +1146,7 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
             `./${temporary}`,
             "--overwrite",
           ], { cwd: recordDir });
-          receipt = fileReceipt(temporaryPath);
+          receipt = fileReceipt(temporaryPath, attachment.size);
         }
         fs.renameSync(temporaryPath, destination);
       } finally {

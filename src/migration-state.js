@@ -142,9 +142,12 @@ function prepareState(file, scope, plan) {
   return state;
 }
 
-function fileReceipt(file) {
+function fileReceipt(file, expectedSize) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.size === 0) throw new Error(`Downloaded attachment is not a nonempty regular file: ${file}`);
+  if (expectedSize !== undefined && stat.size !== expectedSize) {
+    throw new Error(`Downloaded attachment size mismatch: expected ${expectedSize} bytes, received ${stat.size}: ${file}`);
+  }
   const hash = crypto.createHash("sha256");
   const fd = fs.openSync(file, "r");
   try {
@@ -157,8 +160,9 @@ function fileReceipt(file) {
   return { size: stat.size, sha256: hash.digest("hex") };
 }
 
-function downloadIsCurrent(saved, file) {
+function downloadIsCurrent(saved, file, expectedSize) {
   if (!saved || saved.path !== file || !Number.isSafeInteger(saved.size) || !/^[a-f0-9]{64}$/.test(saved.sha256 || "")) return false;
+  if (expectedSize !== undefined && saved.size !== expectedSize) return false;
   try {
     const current = fileReceipt(file);
     return current.size === saved.size && current.sha256 === saved.sha256;

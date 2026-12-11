@@ -75,7 +75,7 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  const mode=data.downloadModes?.[token]||data.downloadMode;
  if(mode==='denied'){console.error('synthetic Base attachment permission denied');process.exit(2);}
  if(mode==='missing'){console.log('{}');process.exit(0);}
- fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':'%PDF-1.4\\nSynthetic invoice '+token+'\\n%%EOF\\n');
+ fs.writeFileSync(path.resolve(option('--output')), mode==='empty'?'':Object.hasOwn(data.downloadContents||{},token)?data.downloadContents[token]:'%PDF-1.4\\nSynthetic invoice '+token+'\\n%%EOF\\n');
  if(mode==='fail'){console.error('synthetic download failure');process.exit(2);}
  console.log(JSON.stringify(native?{ok:true,data:{downloaded:[{record_id:option('--record-id'),file_token:token,saved_path:path.resolve(option('--output'))}]}}:{}));
 }else if(args[0]==='base'&&args[1]==='+record-batch-create'){
@@ -1682,4 +1682,135 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) {
 }
 test('resource references: help does not resolve otherwise invalid resource values', t => {
   const f = fixture(t); succeeds(f.run(['--help', '--sheet-url', 'invalid', '--base-url', 'invalid'])); noReferenceActivity(f);
+});
+
+// Source byte count regression cases.
+function byteSource(f, direction, size) {
+  if (direction === 'base-to-sheet') f.data.records = f.data.records.slice(0, 1);
+  const attachment = direction === 'base-to-sheet' ? f.data.records[0].fields.Files[0] : f.data.values[0][1][0];
+  if (size !== undefined) attachment.size = size;
+  f.update();
+  return attachment;
+}
+function byteFiles(directory) {
+  if (!fs.existsSync(directory)) return [];
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const file = path.join(directory, entry.name);
+    return entry.isDirectory() ? byteFiles(file) : [file];
+  });
+}
+const attachmentWrites = f => f.calls().filter(c => ['+cells-set', '+record-upload-attachment'].includes(c.args[1]));
+const byteDownloads = calls => calls.filter(c => ['+media-download', '+record-download-attachment'].includes(c.args[1]));
+const sourceByteLength = Buffer.byteLength(pdf('token-A'));
+
+for (const direction of ['base-to-sheet', 'sheet-to-base']) {
+  for (const [name, size] of [['negative', -1], ['fractional', 1.5], ['text', '41'], ['object', {}], ['unsafe integer', Number.MAX_SAFE_INTEGER + 1]]) {
+    test(`Source bytes: ${direction} refuses ${name} size metadata before migration`, t => {
+      const f = fixture(t, direction); byteSource(f, direction, size);
+      const result = f.run(); refuses(result); assert.match(result.stderr, /attachment.*size/i);
+      assert.deepEqual(mutations(f.calls()), []);
+      assert.equal(fs.existsSync(path.join(f.root, 'state.json')), false);
+    });
+  }
+  test(`Source bytes: ${direction} refuses conflicting sizes for a repeated token`, t => {
+    const f = fixture(t, direction), attachment = byteSource(f, direction, sourceByteLength);
+    const list = direction === 'base-to-sheet' ? f.data.records[0].fields.Files : f.data.values[0][1];
+    list.push({ ...attachment, size: sourceByteLength + 1 }); f.update();
+    const result = f.run(); refuses(result); assert.match(result.stderr, /size.*disagree/i);
+    assert.deepEqual(mutations(f.calls()), []);
+  });
+  for (const size of [0, sourceByteLength - 1, sourceByteLength + 1]) {
+    test(`Source bytes: ${direction} rejects a nonempty ${sourceByteLength}-byte download declared as ${size}`, t => {
+      const f = fixture(t, direction); byteSource(f, direction, size);
+      const result = f.run(); refuses(result); assert.match(result.stderr, /size mismatch/i);
+      assert.deepEqual(attachmentWrites(f), []);
+      assert.equal(byteDownloads(f.calls()).length, 1);
+      const entry = direction === 'base-to-sheet' ? f.state().records?.['rec-A'] : f.state().rows?.['2'];
+      assert.notEqual(entry?.complete, true);
+      assert.equal(byteFiles(path.join(f.root, direction === 'base-to-sheet' ? 'downloads' : 'cache')).filter(p => /partial|\.upload-/.test(p)).length, 0);
+    });
+  }
+  test(`Source bytes: ${direction} accepts an exact source size`, t => {
+    const f = fixture(t, direction); byteSource(f, direction, sourceByteLength); succeeds(f.run());
+    assert.ok(attachmentWrites(f).length);
+  });
+  for (const [name, size] of [['omitted', undefined], ['null', null]]) {
+    test(`Source bytes: ${direction} retains compatibility with ${name} size metadata`, t => {
+      const f = fixture(t, direction); byteSource(f, direction, size); succeeds(f.run());
+      const offset = f.calls().length; succeeds(f.run());
+      assert.deepEqual(mutations(f.calls().slice(offset)), []);
+    });
+  }
+  test(`Source bytes: ${direction} uses size supplied by a later duplicate attachment`, t => {
+    const f = fixture(t, direction), attachment = byteSource(f, direction);
+    const list = direction === 'base-to-sheet' ? f.data.records[0].fields.Files : f.data.values[0][1];
+    list.push({ ...attachment, size: sourceByteLength + 1 }); f.update();
+    const result = f.run(); refuses(result); assert.match(result.stderr, /size mismatch/i);
+    assert.deepEqual(attachmentWrites(f), []);
+    assert.equal(byteDownloads(f.calls()).length, 1);
+  });
+  test(`Source bytes: ${direction} preflights invalid size in a later row before executing the first`, t => {
+    const f = fixture(t, direction);
+    if (direction === 'base-to-sheet') f.data.records[1].fields.Files[0].size = -1;
+    else {
+      f.data.values.push(['Invoice B', [{ fileToken: 'token-B', name: 'B.pdf', size: -1 }]]);
+      f.args[f.args.indexOf('--range') + 1] = 'A2:B3';
+    }
+    f.update(); const result = f.run(); refuses(result); assert.match(result.stderr, /attachment.*size/i);
+    assert.deepEqual(mutations(f.calls()), []);
+    assert.equal(fs.existsSync(path.join(f.root, 'state.json')), false);
+  });
+}
+
+test('Source bytes: an old upload without byte evidence is retained for review instead of repeated', t => {
+  const f = fixture(t, 'sheet-to-base'); byteSource(f, 'sheet-to-base', sourceByteLength); succeeds(f.run());
+  const state = f.state(); delete state.rows['2'].uploadedTokens['token-A'].size; delete state.rows['2'].uploadedTokens['token-A'].sha256;
+  const file = path.join(f.root, 'state.json'); fs.writeFileSync(file, JSON.stringify(state));
+  const before = fs.readFileSync(file), offset = f.calls().length, result = f.run();
+  refuses(result); assert.match(result.stderr, /cannot verify.*upload.*bytes/i);
+  assert.deepEqual(fs.readFileSync(file), before); assert.deepEqual(mutations(f.calls().slice(offset)), []);
+});
+
+test('Source bytes: verified uploads resume unchanged and refuse a later inconsistent size', t => {
+  const f = fixture(t, 'sheet-to-base'), source = byteSource(f, 'sheet-to-base', sourceByteLength); succeeds(f.run());
+  const saved = f.state().rows['2'].uploadedTokens['token-A'];
+  assert.equal(saved.size, sourceByteLength); assert.match(saved.sha256, /^[a-f0-9]{64}$/);
+  let offset = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(offset)), []);
+  source.size += 1; f.update(); const before = fs.readFileSync(path.join(f.root, 'state.json')); offset = f.calls().length;
+  const result = f.run(); refuses(result); assert.match(result.stderr, /upload.*size.*differ/i);
+  assert.deepEqual(fs.readFileSync(path.join(f.root, 'state.json')), before); assert.deepEqual(mutations(f.calls().slice(offset)), []);
+});
+
+test('Source bytes: a short forward download retries in the retained created record', t => {
+  const f = fixture(t, 'sheet-to-base'), full = pdf('token-A') + '完整合成尾部';
+  byteSource(f, 'sheet-to-base', Buffer.byteLength(full)); f.data.downloadContents = { 'token-A': pdf('token-A') }; f.update();
+  refuses(f.run()); assert.deepEqual(attachmentWrites(f), []); const record = f.state().rows['2'].recordId;
+  const offset = f.calls().length; f.data.downloadContents['token-A'] = full; f.update(); succeeds(f.run());
+  const calls = f.calls().slice(offset); assert.equal(calls.filter(c => c.args[1] === '+record-batch-create').length, 0);
+  assert.equal(calls.filter(c => c.args[1] === '+record-upload-attachment').length, 1);
+  assert.equal(f.state().rows['2'].recordId, record); assert.equal(f.state().rows['2'].uploadedTokens['token-A'].size, Buffer.byteLength(full));
+});
+
+test('Source bytes: a self-consistent old truncated download is repaired without rewriting cells', t => {
+  const f = fixture(t), full = pdf('token-A') + '完整合成尾部'; byteSource(f, 'base-to-sheet'); succeeds(f.run());
+  const state = f.state(), resume = state.resume; state.futureMetadata = { retained: true };
+  fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
+  f.data.records[0].fields.Files[0].size = Buffer.byteLength(full); f.data.downloadContents = { 'token-A': full }; f.update();
+  const offset = f.calls().length; succeeds(f.run()); const calls = f.calls().slice(offset), saved = f.state().records['rec-A'].downloadedTokens['token-A'];
+  assert.equal(byteDownloads(calls).length, 1); assert.equal(calls.filter(c => c.args[1] === '+cells-set').length, 0);
+  assert.equal(fs.readFileSync(saved.path, 'utf8'), full); assert.deepEqual(f.state().resume, resume);
+  assert.deepEqual(f.state().futureMetadata, { retained: true });
+});
+
+test('Source bytes: a failed reverse replacement retains old bytes and checkpoint until a complete retry', t => {
+  const f = fixture(t), full = pdf('token-A') + '完整合成尾部'; byteSource(f, 'base-to-sheet'); succeeds(f.run());
+  const file = path.join(f.root, 'state.json'), before = fs.readFileSync(file), saved = f.state().records['rec-A'].downloadedTokens['token-A'];
+  const oldBytes = fs.readFileSync(saved.path); f.data.records[0].fields.Files[0].size = Buffer.byteLength(full); f.update();
+  let offset = f.calls().length; const result = f.run(); refuses(result); assert.match(result.stderr, /size mismatch/i);
+  assert.deepEqual(fs.readFileSync(file), before); assert.deepEqual(fs.readFileSync(saved.path), oldBytes);
+  assert.equal(f.calls().slice(offset).filter(c => c.args[1] === '+cells-set').length, 0);
+  assert.equal(byteFiles(path.join(f.root, 'downloads')).filter(p => p.includes('.partial-')).length, 0);
+  f.data.downloadContents = { 'token-A': full }; f.update(); offset = f.calls().length; succeeds(f.run());
+  assert.equal(fs.readFileSync(f.state().records['rec-A'].downloadedTokens['token-A'].path, 'utf8'), full);
+  assert.equal(f.calls().slice(offset).filter(c => c.args[1] === '+cells-set').length, 0);
 });
