@@ -621,11 +621,18 @@ function buildRows(values, args, rangeInfo, fieldMap) {
     if (createsRecords && titleField && cells[titleField] == null) {
       cells[titleField] = renderTemplate(args["title-template"] || "发票 {{row}}", rowNumber);
     }
+    const rawRecordId = recordIdIndex == null ? null : sheetCellValue(row[recordIdIndex]);
+    // Validate every actionable row while building the plan, before taking a
+    // checkpoint lock or uploading any earlier row. Identifiers are text, not
+    // arbitrary cell values coerced into an accidental destination.
+    if (!createsRecords && attachments.length && (typeof rawRecordId !== "string" || !rawRecordId.trim())) {
+      throw new Error(`Row ${rowNumber} has attachments but no record_id string; no migration writes were performed`);
+    }
     return {
       rowNumber,
       cells,
       attachments,
-      recordId: recordIdIndex == null ? null : String(sheetCellValue(row[recordIdIndex]) || "").trim(),
+      recordId: typeof rawRecordId === "string" ? rawRecordId.trim() : null,
     };
   });
 }

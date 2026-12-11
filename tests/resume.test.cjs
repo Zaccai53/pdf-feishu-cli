@@ -1920,3 +1920,29 @@ for(const direction of ['sheet-to-base','base-to-sheet'])test(`Checkpoint links:
   try{await waitForFile(gate.ready);fs.unlinkSync(alias);fs.symlinkSync('other.json',alias);}finally{fs.writeFileSync(gate.release,'release');completed=await running.done;}
   succeeds(completed);assert.deepEqual(JSON.parse(fs.readFileSync(other)),{custom:'other checkpoint'});assert(fs.lstatSync(alias).isSymbolicLink());const state=JSON.parse(fs.readFileSync(target));assert(Object.values(state[direction==='sheet-to-base'?'rows':'records']).every(entry=>entry.complete));setOption(f,'--state-file',target);const count=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(count)),[]);
 });
+
+for (const [label, id] of [['empty', ''], ['whitespace', '   '], ['null', null], ['number', 123], ['boolean', true], ['object', { text: 'rec-existing-B' }], ['array', ['rec-existing-B']]]) {
+  for (const preview of [false, true]) test(`existing record preflight: later ${label} ID refuses the entire ${preview ? 'preview' : 'migration'}`, t => {
+    const f = fixture(t, 'sheet-to-base');
+    f.args.splice(f.args.indexOf('--field-map'), 2);
+    f.data.values = [['rec-existing-A', [{fileToken:'token-A', name:'A.pdf'}]], [id, [{fileToken:'token-B', name:'B.pdf'}]]];
+    f.update();
+    const extra = ['--range','A2:B3','--record-id-col','A', ...(preview ? ['--dry-run'] : [])];
+    const result = f.run(extra); refuses(result);
+    assert.match(result.stderr, /Row 3.*record_id/);
+    assert.deepEqual(mutations(f.calls()), []);
+    assert(!fs.existsSync(path.join(f.root, 'state.json')));
+    assert(!fs.existsSync(path.join(f.root, 'cache')));
+  });
+}
+
+test('existing record preflight: attachment-free rows need no identifier and valid rows resume', t => {
+  const f = fixture(t, 'sheet-to-base'); f.args.splice(f.args.indexOf('--field-map'), 2);
+  f.data.values = [[null, []], [' rec-existing-B ', [{fileToken:'token-B', name:'B.pdf'}]]]; f.update();
+  const extra = ['--range','A2:B3','--record-id-col','A'];
+  succeeds(f.run(extra));
+  assert.equal(uploadCalls(f).length, 1);
+  assert.equal(callOption(uploadCalls(f)[0], '--record-id'), 'rec-existing-B');
+  const before = f.calls().length; succeeds(f.run(extra));
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+});

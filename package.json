@@ -1,6 +1,6 @@
 {
   "name": "pdf-feishu-cli",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "Migrate invoice attachments between Feishu Sheets and Base with lark-cli",
   "license": "MIT",
   "repository": {
