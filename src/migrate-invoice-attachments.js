@@ -830,31 +830,76 @@ function recordListData(payload) {
   return data;
 }
 
-function extractBaseRows(payload) {
+function extractBaseRows(payload, requestedFields, attachmentField) {
   const data = recordListData(payload);
   const rows = data.data ?? data.records ?? data.items;
   if (!Array.isArray(rows)) throw new Error("Invalid record-list response: missing record rows");
-  const fields = data?.fields || [];
+  if (data.ignored_fields != null && (!Array.isArray(data.ignored_fields) || data.ignored_fields.length)) {
+    throw new Error("Incomplete record-list response: ignored_fields must be empty; no migration writes were performed");
+  }
+  const fields = data.fields;
   const recordIds = data?.record_id_list || [];
+  if (data.record_id_list !== undefined && (!Array.isArray(data.record_id_list) || recordIds.length !== rows.length)) {
+    throw new Error("Invalid record-list response: record IDs do not match the record rows");
+  }
+  const matrix = rows.some(Array.isArray) || (rows.length === 0 && Object.hasOwn(data, "data"));
+  let projection, bindings = null;
+  if (matrix || fields !== undefined || data.field_id_list !== undefined || data.field_type_list !== undefined) {
+    if (!Array.isArray(fields) || fields.some(field => typeof field !== "string" || !field.trim())) {
+      throw new Error("Invalid record-list response: matrix fields must be non-empty strings");
+    }
+    const ids = data.field_id_list;
+    const types = data.field_type_list;
+    for (const [label, values] of [["field_id_list", ids], ["field_type_list", types]]) {
+      if (values !== undefined && (!Array.isArray(values) || values.length !== fields.length
+        || values.some(value => typeof value !== "string" || !value.trim()))) {
+        throw new Error(`Invalid record-list response: ${label} must match the field columns`);
+      }
+    }
+    if (ids && new Set(ids).size !== ids.length) throw new Error("Invalid record-list response: duplicate field IDs");
+    // Empty pages may omit their projected columns. They contribute no cells
+    // and must not invent or replace bindings for earlier populated pages.
+    if (rows.length) {
+      projection = [...new Set(requestedFields)].map(reference => {
+        const matches = fields.flatMap((name, index) => name === reference || ids?.[index] === reference ? [index] : []);
+        if (matches.length !== 1) throw new Error(`Invalid record-list response: ${matches.length ? "ambiguous" : "missing"} requested field ${JSON.stringify(reference)}`);
+        const index = matches[0];
+        if (reference === attachmentField && types && types[index] !== "attachment") {
+          throw new Error(`Invalid record-list response: attachment field ${JSON.stringify(reference)} is not an attachment column`);
+        }
+        return { reference, index, name: fields[index], id: ids?.[index] ?? null, type: types?.[index] ?? null };
+      });
+      bindings = projection.map(({ reference, name, id, type }) => ({ reference, name, id, type }));
+    }
+  }
   let records;
 
-  if (rows.every((row) => Array.isArray(row))) {
-    if (!Array.isArray(fields) || fields.some(field => typeof field !== "string" || !field)
-      || !Array.isArray(recordIds) || recordIds.length !== rows.length) {
+  if (matrix) {
+    if (!Array.isArray(recordIds) || recordIds.length !== rows.length) {
       throw new Error("Invalid record-list response: matrix fields or record IDs are missing");
     }
-    records = rows.map((row, index) => ({
-      recordId: recordIds[index],
-      cells: Object.fromEntries(fields.map((field, fieldIndex) => [field, row[fieldIndex]])),
-    }));
+    records = rows.map((row, index) => {
+      if (!Array.isArray(row) || row.length !== fields.length) throw new Error(`Invalid record-list response: matrix row ${index + 1} does not match its field columns`);
+      return { recordId: recordIds[index], cells: Object.fromEntries(projection.map(({ reference, index }) => [reference, row[index]])) };
+    });
   } else {
     records = rows.map((record, index) => {
       if (!record || typeof record !== "object" || Array.isArray(record)) {
         throw new Error("Invalid record-list response: record must be an object");
       }
+      const cells = Object.hasOwn(record, "fields") ? record.fields : Object.hasOwn(record, "cell_values") ? record.cell_values : record;
+      if (!cells || typeof cells !== "object" || Array.isArray(cells)) throw new Error("Invalid record-list response: invalid record fields");
+      const recordId = record.record_id || record.recordId || recordIds[index];
+      if (recordIds[index] !== undefined && recordId !== recordIds[index]) throw new Error("Invalid record-list response: conflicting record IDs");
       return {
-        recordId: record.record_id || record.recordId || recordIds[index],
-        cells: record.fields || record.cell_values || record,
+        recordId,
+        cells: projection ? Object.fromEntries(projection.map(({ reference, name, id }) => {
+          const keys = [...new Set([name, id].filter(value => value !== null))].filter(key => Object.hasOwn(cells, key));
+          if (keys.length > 1 && JSON.stringify(cells[keys[0]]) !== JSON.stringify(cells[keys[1]])) {
+            throw new Error(`Invalid record-list response: conflicting values for requested field ${JSON.stringify(reference)}`);
+          }
+          return [reference, keys.length ? cells[keys[0]] : null];
+        })) : cells,
       };
     });
   }
@@ -862,7 +907,7 @@ function extractBaseRows(payload) {
     || !record.cells || typeof record.cells !== "object" || Array.isArray(record.cells))) {
     throw new Error("Invalid record-list response: missing record ID or invalid fields");
   }
-  return records;
+  return { records, bindings };
 }
 
 function listBaseRows(args, fields) {
@@ -870,6 +915,7 @@ function listBaseRows(args, fields) {
   const recordIds = new Set();
   let offset = 0;
   let revision;
+  let columnBindings;
   while (true) {
     const command = [
       "base",
@@ -902,7 +948,14 @@ function listBaseRows(args, fields) {
       }
       revision = currentRevision;
     }
-    const pageRows = extractBaseRows(data);
+    const { records: pageRows, bindings } = extractBaseRows(data, fields, args["base-attachment-field"]);
+    if (pageRows.length) {
+      const currentBindings = JSON.stringify(bindings);
+      if (columnBindings !== undefined && columnBindings !== currentBindings) {
+        throw new Error("Base source field bindings changed between pages; rerun after the source is stable");
+      }
+      columnBindings = currentBindings;
+    }
     for (const row of pageRows) {
       if (recordIds.has(row.recordId)) throw new Error(`Duplicate Base record ID across pages: ${row.recordId}`);
       recordIds.add(row.recordId);

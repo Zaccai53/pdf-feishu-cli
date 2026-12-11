@@ -26,6 +26,7 @@ if(args[0]==='base'&&args[1]==='+record-list'){
  if(data.emptyHasMore && offset){console.error('unexpected second request after an empty page');process.exit(2);}
  const records=data.emptyHasMore?[]:data.pageSize?data.records.slice(offset,offset+data.pageSize):data.records;
  const more=data.emptyHasMore||Boolean(data.pageSize&&offset+records.length<data.records.length);
+ if(data.listOutputs||Object.hasOwn(data,'listOutput')){console.log(JSON.stringify(data.listOutputs?data.listOutputs[offset]:data.listOutput));process.exit(0);}
  let body={records,has_more:more};
  if(data.listFormat==='matrix'){
   const fields=['Title','Files'];body={fields,record_id_list:records.map(r=>r.record_id),data:records.map(r=>fields.map(f=>r.fields[f])),has_more:more};
@@ -168,6 +169,118 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
 function succeeds(result) { assert.equal(result.status, 0, result.stderr || result.error?.message); }
 function refuses(result) { assert.notEqual(result.status, 0, result.stdout); }
 const mutations = calls => calls.filter(c => ['+cells-set', '+record-batch-create', '+record-upload-attachment', '+media-download', '+record-download-attachment'].includes(c.args[1]));
+
+function sourceMatrix(records, changes = {}) {
+  return { fields: ['Title', 'Files'], field_id_list: ['fld-title', 'fld-files'], field_type_list: ['text', 'attachment'],
+    record_id_list: records.map(record => record.record_id),
+    data: records.map(record => [record.fields.Title, record.fields.Files]),
+    has_more: false, timezone: 'Asia/Shanghai', ...changes };
+}
+function matrixFixture(t) {
+  const f = fixture(t); f.data.listOutput = sourceMatrix(f.data.records); f.update(); return f;
+}
+function noReverseEffects(f, result) {
+  refuses(result); assert.match(result.stderr, /record.list|field bindings/i);
+  assert.deepEqual(mutations(f.calls()), []);
+  for (const name of ['state.json', 'downloads']) assert(!fs.existsSync(path.join(f.root, name)), name);
+  assert.deepEqual(f.read('cells.json'), {});
+}
+
+for (const [name, extra] of [
+  ['attachment ID', ['--base-attachment-field', 'fld-files']],
+  ['ordinary field ID', ['--field-map', '{"fld-title":"A"}']],
+  ['both IDs', ['--base-attachment-field', 'fld-files', '--field-map', '{"fld-title":"A"}']],
+  ['both names', []],
+]) test(`Base source columns: ${name} resolve to actual matrix columns`, t => {
+  const f = matrixFixture(t); succeeds(f.run(extra));
+  assert.deepEqual(f.read('cells.json'), { A2: 'Invoice A', B2: 'A.pdf', A3: 'Invoice B', B3: 'B.pdf' });
+  assert.equal(f.calls().filter(c => c.args[1] === '+record-download-attachment').length, 2);
+  assert.equal(fs.readFileSync(f.state().records['rec-A'].downloadedTokens['token-A'].path, 'utf8'), pdf('token-A'));
+  const before = f.calls().length; succeeds(f.run(extra)); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+for (const [name, change] of [
+  ['short row', data => { data.data[1].pop(); }],
+  ['long row', data => { data.data[1].push('extra'); }],
+  ['mixed row types', data => { data.data[1] = { Title: 'wrong shape' }; }],
+  ['missing name schema', data => { delete data.fields; }],
+  ['blank column name', data => { data.fields[1] = ' '; }],
+  ['missing requested name', data => { data.fields[0] = 'Renamed'; }],
+  ['duplicate selected name', data => { data.fields[1] = 'Title'; }],
+  ['duplicate IDs', data => { data.field_id_list[1] = data.field_id_list[0]; }],
+  ['short ID metadata', data => { data.field_id_list.pop(); }],
+  ['invalid ID metadata', data => { data.field_id_list = null; }],
+  ['blank field ID', data => { data.field_id_list[0] = ''; }],
+  ['short type metadata', data => { data.field_type_list.pop(); }],
+  ['invalid type metadata', data => { data.field_type_list = {}; }],
+  ['wrong attachment type', data => { data.field_type_list[1] = 'text'; }],
+  ['ignored requested field', data => { data.ignored_fields = [{ id: 'fld-files', name: 'Files', reason: 'unreadable' }]; }],
+  ['malformed ignored-fields diagnostic', data => { data.ignored_fields = {}; }],
+  ['record ID count mismatch', data => { data.record_id_list.pop(); }],
+]) test(`Base source columns: ${name} stops before local or remote migration effects`, t => {
+  const f = matrixFixture(t); change(f.data.listOutput); f.update(); noReverseEffects(f, f.run());
+});
+
+test('Base source columns: missing requested ID is not written as an empty value', t => {
+  const f = matrixFixture(t); noReverseEffects(f, f.run(['--field-map', '{"fld-missing":"A"}']));
+});
+test('Base source columns: a name matching another field ID is ambiguous', t => {
+  const f = matrixFixture(t); f.data.listOutput.fields[0] = 'fld-files'; f.update();
+  noReverseEffects(f, f.run(['--base-attachment-field', 'fld-files', '--field-map', '{}']));
+});
+test('Base source columns: duplicate labels can still be selected by unique physical IDs', t => {
+  const f = matrixFixture(t); f.data.listOutput.fields = ['Same', 'Same']; f.update();
+  succeeds(f.run(['--base-attachment-field', 'fld-files', '--field-map', '{"fld-title":"A"}']));
+  assert.deepEqual(f.read('cells.json'), { A2: 'Invoice A', B2: 'A.pdf', A3: 'Invoice B', B3: 'B.pdf' });
+});
+test('Base source columns: explicit null, false, zero and empty cells retain their meaning', t => {
+  const f = matrixFixture(t);
+  const values = [null, false, 0, ''];
+  f.data.records = values.map((value, index) => ({ record_id: `rec-empty-${index}`, fields: { Title: value, Files: [] } }));
+  f.data.listOutput = sourceMatrix(f.data.records); f.update(); succeeds(f.run());
+  assert.deepEqual(f.read('cells.json'), { A2: '', B2: '', A3: false, B3: '', A4: 0, B4: '', A5: '', B5: '' });
+});
+for (const ignored of [null, []]) test(`Base source columns: empty ignored_fields ${JSON.stringify(ignored)} remains compatible`, t => {
+  const f = matrixFixture(t); f.data.listOutput.ignored_fields = ignored; f.update(); succeeds(f.run());
+  assert.equal(f.read('cells.json').A2, 'Invoice A');
+});
+test('Base source columns: column reordering across pages preserves ID and name bindings', t => {
+  const f = matrixFixture(t); const [a,b] = f.data.records;
+  f.data.listOutputs = [sourceMatrix([a], { has_more: true }), sourceMatrix([b], {
+    fields: ['Files', 'Title'], field_id_list: ['fld-files', 'fld-title'], field_type_list: ['attachment', 'text'], data: [[b.fields.Files, b.fields.Title]]
+  })]; delete f.data.listOutput; f.update();
+  succeeds(f.run(['--base-attachment-field', 'fld-files']));
+  assert.deepEqual(f.read('cells.json'), { A2: 'Invoice A', B2: 'A.pdf', A3: 'Invoice B', B3: 'B.pdf' });
+});
+for (const [name, change] of [
+  ['changed physical field', data => { data.field_id_list[0] = 'fld-replaced-title'; }],
+  ['changed field type', data => { data.field_type_list[0] = 'number'; }],
+  ['lost identity metadata', data => { delete data.field_id_list; }],
+  ['malformed later row', data => { data.data[0].pop(); }],
+  ['later ignored field', data => { data.ignored_fields = [{ id: 'fld-files' }]; }],
+]) test(`Base source columns: ${name} on a later page stops the entire export before effects`, t => {
+  const f = matrixFixture(t); f.data.listOutputs = f.data.records.map((record,index) => sourceMatrix([record], { has_more: index === 0 }));
+  delete f.data.listOutput; change(f.data.listOutputs[1]); f.update(); noReverseEffects(f, f.run());
+});
+test('Base source columns: valid empty matrix page does not invent bindings or writes', t => {
+  const f = matrixFixture(t); f.data.listOutput = sourceMatrix([], { fields: [], field_id_list: [], field_type_list: [] }); f.update();
+  succeeds(f.run()); assert.deepEqual(mutations(f.calls()), []);
+});
+test('Base source columns: empty matrix cannot silently discard unmatched record IDs', t => {
+  const f = matrixFixture(t); f.data.listOutput.data = []; f.update(); noReverseEffects(f, f.run());
+});
+test('Base source columns: metadata supports ID projection of object records too', t => {
+  const f = matrixFixture(t), data = f.data.listOutput; delete data.data; data.records = f.data.records; f.update();
+  succeeds(f.run(['--base-attachment-field', 'fld-files', '--field-map', '{"fld-title":"A"}']));
+  assert.deepEqual(f.read('cells.json'), { A2: 'Invoice A', B2: 'A.pdf', A3: 'Invoice B', B3: 'B.pdf' });
+});
+test('Base source columns: conflicting name and ID values in object records stop before effects', t => {
+  const f = matrixFixture(t), data = f.data.listOutput; delete data.data; data.records = f.data.records;
+  data.records[0].fields['fld-title'] = 'Other title'; f.update(); noReverseEffects(f, f.run());
+});
+for (const invalid of [null, false, 0, '', []]) test(`Base source columns: invalid object fields ${JSON.stringify(invalid)} are not empty cells`, t => {
+  const f = fixture(t); f.data.records[0].fields = invalid; f.update(); noReverseEffects(f, f.run());
+});
 
 for (const [direction, option, value] of [
   ['sheet-to-base', 'record-id-column', 'A'],
