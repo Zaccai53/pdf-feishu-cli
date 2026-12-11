@@ -856,6 +856,17 @@ function migrateRowsLocked(rows, args, stateFile) {
     }
 
     if (!rowState.recordId) {
+      if (!args["record-id-col"]) {
+        // The command may create remotely and then exit or lose its receipt.
+        // Persist a retry hold before it can run, not after it returns.
+        state.unconfirmedCreation = {
+          rowNumber: row.rowNumber,
+          reason: "Creation command is starting; no receipt has been durably saved",
+          observedAt: new Date().toISOString(),
+        };
+        state.resume.version = 2;
+        saveState(stateFile, state);
+      }
       let creation;
       try { creation = createRecord(row, args); }
       catch (error) {
@@ -875,6 +886,8 @@ function migrateRowsLocked(rows, args, stateFile) {
       rowState.recordId = creation.recordId;
       if (creation.creationIssue !== undefined) rowState.creationIssue = creation.creationIssue;
       state.rows[rowKey] = rowState;
+      delete state.unconfirmedCreation;
+      state.resume.version = 1;
       saveState(stateFile, state);
       console.log(`Row ${row.rowNumber}: created record ${rowState.recordId}`);
       requireCompleteCreation(rowState, row.rowNumber, stateFile);

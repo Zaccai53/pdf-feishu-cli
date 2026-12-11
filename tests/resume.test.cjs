@@ -89,6 +89,11 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  if(mode==='fail'){console.error('synthetic download failure');process.exit(2);}
  console.log(JSON.stringify(native?{ok:true,data:{downloaded:[{record_id:option('--record-id'),file_token:token,saved_path:path.resolve(option('--output'))}]}}:{}));
 }else if(args[0]==='base'&&args[1]==='+record-batch-create'){
+ if(data.requireCreationIntent){
+  const state=JSON.parse(fs.readFileSync(path.join(root,'state.json'),'utf8'));
+  if(state.resume.version!==2||state.unconfirmedCreation?.rowNumber!==2){console.error('creation started without a durable intent');process.exit(93);}
+  fs.writeFileSync(path.join(root,'observed-intent.json'),JSON.stringify(state.unconfirmedCreation));
+ }
  const body=JSON.parse(option('--json'));
  // Canonical base/v3 batch-create contract: each entry is a field map.
  // A permissive fake used to accept any JSON, hiding the old fields/rows body.
@@ -101,6 +106,9 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  const file=path.join(root,'created-records.json');
  const records=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[];
  records.push(record);fs.writeFileSync(file,JSON.stringify(records));
+ if(data.creationFailureAfterPersist==='nonzero'){console.error('synthetic failure after remote create');process.exit(2);}
+ if(data.creationFailureAfterPersist==='signal'){process.kill(process.pid,'SIGTERM');}
+ if(data.creationFailureAfterPersist==='ok-false'){console.log(JSON.stringify({ok:false,error:{message:'synthetic transport failure after remote create'}}));process.exit(0);}
  const result={record_id_list:[record.record_id]};
  if(Object.hasOwn(data,'ignoredFields'))result.ignored_fields=data.ignoredFields;
  let reply=data.createEnvelope?{ok:true,data:result}:result;
@@ -2067,4 +2075,93 @@ for(const output of ['empty','whitespace'])test(`Creation receipt: zero-exit ${o
 });
 test('Creation receipt: explicit successful ID on stderr remains usable without a second record',t=>{
  const f=fixture(t,'sheet-to-base');f.data.creationOutput='stderr';f.update();succeeds(f.run());const [created]=f.read('created-records.json');assert.equal(f.state().rows['2'].recordId,created.record_id);assert.equal(f.state().rows['2'].complete,true);assert(!Object.hasOwn(f.state(),'unconfirmedCreation'));const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.read('created-records.json').length,1);
+});
+
+for (const failure of ['nonzero', 'signal', 'ok-false']) test(`Creation intent: ${failure} after remote persistence cannot create a second record`, t => {
+  const f = fixture(t, 'sheet-to-base');
+  f.data.creationFailureAfterPersist = failure; f.update();
+  refuses(f.run());
+  assert.equal(f.read('created-records.json').length, 1);
+  assert.equal(f.state().resume.version, 2);
+  assert.equal(f.state().unconfirmedCreation.rowNumber, 2);
+  const before = f.calls().length, bytes = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  refuses(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(f.read('created-records.json').length, 1);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), bytes);
+});
+
+test('Creation intent: the real child observes its hold before creating and a confirmed receipt clears it', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.requireCreationIntent = true; f.update();
+  succeeds(f.run());
+  assert.equal(f.read('observed-intent.json').rowNumber, 2);
+  assert.equal(f.state().resume.version, 1);
+  assert(!Object.hasOwn(f.state(), 'unconfirmedCreation'));
+  assert.equal(f.state().rows['2'].recordId, f.read('created-records.json')[0].record_id);
+});
+
+function creationStateSavePreload(f, phase, gated = false) {
+  const preload = path.join(f.root, `creation-${phase}.cjs`), ready = path.join(f.root, 'creation-save-ready');
+  const target = path.join(fs.realpathSync(f.root), 'state.json');
+  const action = gated
+    ? `fs.writeFileSync(${JSON.stringify(ready)},'ready');while(true)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);`
+    : `throw new Error('synthetic ${phase} checkpoint failure');`;
+  fs.writeFileSync(preload, `const fs=require('node:fs'),path=require('node:path'),rename=fs.renameSync;
+fs.renameSync=function(from,to){if(path.resolve(to)===${JSON.stringify(target)}){
+ const state=JSON.parse(fs.readFileSync(from,'utf8'));
+ const matches=${phase === 'intent' ? "Object.hasOwn(state,'unconfirmedCreation')" : "!Object.hasOwn(state,'unconfirmedCreation')&&Boolean(state.rows?.['2']?.recordId)"};
+ if(matches){${action}}
+}return rename.apply(this,arguments)};`);
+  return { preload, ready };
+}
+
+test('Creation intent: a failed intent save prevents the create command from running', t => {
+  const f = fixture(t, 'sheet-to-base'), gate = creationStateSavePreload(f, 'intent');
+  refuses(f.run([], { preload: gate.preload }));
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  assert(!fs.existsSync(path.join(f.root, 'created-records.json')));
+  assert.equal(f.state().resume.version, 1);
+  assert(!Object.hasOwn(f.state(), 'unconfirmedCreation'));
+  succeeds(f.run());
+  assert.equal(f.read('created-records.json').length, 1);
+});
+
+test('Creation intent: a failed receipt save retains the already durable hold', t => {
+  const f = fixture(t, 'sheet-to-base'), gate = creationStateSavePreload(f, 'receipt');
+  refuses(f.run([], { preload: gate.preload }));
+  assert.equal(f.read('created-records.json').length, 1);
+  assert.equal(f.state().resume.version, 2);
+  assert.equal(f.state().unconfirmedCreation.rowNumber, 2);
+  const before = f.calls().length; refuses(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(f.read('created-records.json').length, 1);
+});
+
+for (const phase of ['before command', 'before receipt save']) test(`Creation intent: terminated parent ${phase} cannot replay after stale-lock review`, async t => {
+  const f = fixture(t, 'sheet-to-base');
+  const gate = phase === 'before command' ? gatePreload(f, '+record-batch-create') : creationStateSavePreload(f, 'receipt', true);
+  const running = f.start([], { preload: gate.preload });
+  try { await waitForFile(gate.ready); }
+  finally { running.child.kill('SIGKILL'); await running.done; }
+  const state = f.state();
+  assert.equal(state.resume.version, 2);
+  assert.equal(state.unconfirmedCreation.rowNumber, 2);
+  const created = fs.existsSync(path.join(f.root, 'created-records.json')) ? f.read('created-records.json').length : 0;
+  assert.equal(created, phase === 'before command' ? 0 : 1);
+  // Only this fixture's now-exited owner is removed, modeling explicit review.
+  fs.rmSync(path.join(f.root, 'state.json.lock'), { recursive: true });
+  const before = f.calls().length, bytes = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  refuses(f.run());
+  assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), bytes);
+});
+
+test('Creation intent: existing target IDs never need an external creation hold', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.values[0].push('rec-existing'); f.update();
+  const gate = creationStateSavePreload(f, 'intent');
+  succeeds(f.run(['--record-id-col', 'C', '--range', 'A2:C2'], { preload: gate.preload }));
+  assert(!f.calls().some(c => c.args[1] === '+record-batch-create'));
+  assert.equal(f.state().rows['2'].recordId, 'rec-existing');
+  assert.equal(f.state().rows['2'].complete, true);
+  assert.equal(f.state().resume.version, 1);
 });
