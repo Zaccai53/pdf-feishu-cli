@@ -12,14 +12,30 @@ function digest(value) {
   return crypto.createHash("sha256").update(text).digest("hex");
 }
 
-function withStateLock(file, action) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  let canonical;
-  try { canonical = fs.realpathSync(file); }
-  catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    canonical = path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+// Follow file links before locking or replacing a checkpoint. Atomic rename
+// must replace the resolved file, never the caller's symbolic-link alias.
+function canonicalStateFile(file) {
+  let current = path.resolve(file);
+  const seen = new Set();
+  while (true) {
+    fs.mkdirSync(path.dirname(current), { recursive: true });
+    const parent = fs.realpathSync(path.dirname(current));
+    current = path.join(parent, path.basename(current));
+    let stat;
+    try { stat = fs.lstatSync(current); }
+    catch (error) {
+      if (error.code === "ENOENT") return current;
+      throw error;
+    }
+    if (!stat.isSymbolicLink()) return fs.realpathSync(current);
+    if (seen.has(current)) throw new Error(`Checkpoint symbolic link cycle: ${file}`);
+    seen.add(current);
+    current = path.resolve(parent, fs.readlinkSync(current));
   }
+}
+
+function withStateLock(file, action) {
+  const canonical = canonicalStateFile(file);
   const directory = `${canonical}.lock`;
   try { fs.mkdirSync(directory, { mode: 0o700 }); }
   catch (error) {
@@ -36,7 +52,7 @@ function withStateLock(file, action) {
   let failure;
   try {
     fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
-    return action();
+    return action(canonical);
   } catch (error) {
     failure = error;
     throw error;
@@ -53,7 +69,7 @@ function withStateLock(file, action) {
 }
 
 function saveState(file, state) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  file = canonicalStateFile(file);
   const temporary = `${file}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
   let fd;
   try {

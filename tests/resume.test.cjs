@@ -1895,3 +1895,28 @@ test('Receipt keys: an old completed row with a lost upload receipt is retained 
   assert.match(result.stderr, /Invalid resume progress/); assert.deepEqual(fs.readFileSync(file), before);
   assert.deepEqual(mutations(f.calls().slice(offset)), []);
 });
+
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const kind of ['relative','chain','dangling'])test(`Checkpoint links: ${direction} resumes through ${kind} file aliases`,t=>{
+  const f=fixture(t,direction),target=path.join(f.root,'state.json'),alias=path.join(f.root,'current.json');
+  if(kind!=='dangling')fs.writeFileSync(target,'{}');
+  if(kind==='chain'){fs.symlinkSync('state.json',path.join(f.root,'middle.json'));fs.symlinkSync('middle.json',alias);}else fs.symlinkSync('state.json',alias);
+  succeeds(f.run(['--state-file',alias]));assert(fs.lstatSync(alias).isSymbolicLink(),'file alias was replaced');
+  const state=JSON.parse(fs.readFileSync(target));assert(Object.values(state[direction==='sheet-to-base'?'rows':'records']).every(entry=>entry.complete));
+  const count=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(count)),[],'canonical retry repeated migration');
+  const again=f.calls().length;succeeds(f.run(['--state-file',alias]));assert.deepEqual(mutations(f.calls().slice(again)),[],'alias retry repeated migration');
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const access of ['alias','canonical'])test(`Checkpoint links: busy ${direction} rejects a second ${access} writer after saving`,async t=>{
+  const first=fixture(t,direction),second=fixture(t,direction),target=path.join(first.root,'state.json'),alias=path.join(first.root,'current.json');
+  fs.writeFileSync(target,'{}');fs.symlinkSync('state.json',alias);setOption(first,'--state-file',alias);setOption(second,'--state-file',access==='alias'?alias:target);
+  if(direction==='base-to-sheet')setOption(second,'--download-dir',path.join(first.root,'downloads'));
+  const gate=gatePreload(first,direction==='sheet-to-base'?'+record-upload-attachment':'+cells-set'),running=first.start([],{preload:gate.preload});let completed;
+  try{await waitForFile(gate.ready);const before=fs.readFileSync(target);succeeds(second.run(['--dry-run']));assert.deepEqual(mutations(second.calls()),[]);const result=second.run();refuses(result);assert.match(result.stderr,/checkpoint.*in use/i);assert.deepEqual(mutations(second.calls()),[]);assert.deepEqual(fs.readFileSync(target),before);assert(fs.lstatSync(alias).isSymbolicLink());}
+  finally{fs.writeFileSync(gate.release,'release');completed=await running.done;}
+  succeeds(completed);assert(!fs.existsSync(target+'.lock'));assert(!fs.existsSync(alias+'.lock'));const count=second.calls().length;succeeds(second.run());assert.deepEqual(mutations(second.calls().slice(count)),[]);
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Checkpoint links: ${direction} retains its original target after alias relinking`,async t=>{
+  const f=fixture(t,direction),target=path.join(f.root,'state.json'),other=path.join(f.root,'other.json'),alias=path.join(f.root,'current.json');fs.writeFileSync(target,'{}');fs.writeFileSync(other,'{"custom":"other checkpoint"}');fs.symlinkSync('state.json',alias);setOption(f,'--state-file',alias);
+  const gate=gatePreload(f,direction==='sheet-to-base'?'+record-upload-attachment':'+cells-set'),running=f.start([],{preload:gate.preload});let completed;
+  try{await waitForFile(gate.ready);fs.unlinkSync(alias);fs.symlinkSync('other.json',alias);}finally{fs.writeFileSync(gate.release,'release');completed=await running.done;}
+  succeeds(completed);assert.deepEqual(JSON.parse(fs.readFileSync(other)),{custom:'other checkpoint'});assert(fs.lstatSync(alias).isSymbolicLink());const state=JSON.parse(fs.readFileSync(target));assert(Object.values(state[direction==='sheet-to-base'?'rows':'records']).every(entry=>entry.complete));setOption(f,'--state-file',target);const count=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(count)),[]);
+});

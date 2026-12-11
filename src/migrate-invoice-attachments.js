@@ -779,7 +779,7 @@ function validateUploadedSizes(rows, state, stateFile) {
 
 function migrateRows(rows, args) {
   const stateFile = path.resolve(args["state-file"] || defaultStateFile(args));
-  return withStateLock(stateFile, () => migrateRowsLocked(rows, args, stateFile));
+  return withStateLock(stateFile, canonicalFile => migrateRowsLocked(rows, args, canonicalFile));
 }
 
 function migrateRowsLocked(rows, args, stateFile) {
@@ -1089,7 +1089,7 @@ function reverseRecordDirectory(args, recordId) {
 
 function migrateReverseRows(rows, args) {
   const stateFile = path.resolve(args["state-file"] || defaultReverseStateFile(args));
-  return withStateLock(stateFile, () => migrateReverseRowsLocked(rows, args, stateFile));
+  return withStateLock(stateFile, canonicalFile => migrateReverseRowsLocked(rows, args, canonicalFile));
 }
 
 function migrateReverseRowsLocked(rows, args, stateFile) {
