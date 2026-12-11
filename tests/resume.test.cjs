@@ -80,6 +80,8 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
   if(!option('--output').startsWith('./')||path.isAbsolute(option('--output'))||!args.includes('--overwrite')){console.error('expected relative temporary file output');process.exit(2);}
   if(data.unavailableTokens?.includes(token)){console.error('synthetic token missing in Base attachment metadata');process.exit(2);}
  }
+ // Optional strict byte limit models a 255-byte filesystem component on any test host.
+ if(data.filenameByteLimit&&Buffer.byteLength(path.basename(option('--output')))>data.filenameByteLimit){console.error('Synthetic filesystem ENAMETOOLONG: filename exceeds byte limit');process.exit(2);}
  const mode=data.downloadModes?.[token]||data.downloadMode;
  if(mode==='denied'){console.error('synthetic Base attachment permission denied');process.exit(2);}
  if(mode==='missing'){console.log('{}');process.exit(0);}
@@ -1983,4 +1985,40 @@ test('explicit CLI failure: metadata rejection remains a read-only refusal',t=>{
 test('explicit CLI failure: existing empty-object upload success remains resumable',t=>{
   const f=fixture(t,'sheet-to-base');succeeds(f.run());const before=f.calls().length;succeeds(f.run());
   assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.state().rows['2'].complete,true);
+});
+
+for (const [label,name] of [
+ ['long Chinese','中文发票'.repeat(30)+'.pdf'],
+ ['long emoji','😀'.repeat(90)+'.pdf'],
+ ['composed accents','é'.repeat(120)+'.pdf'],
+ ['long ASCII','invoice-'.repeat(35)+'.pdf'],
+ ['ordinary Unicode','南京发票😀.pdf'],
+ ['ordinary ASCII','invoice.pdf'],
+ ['multiple dots','invoice.final.pdf'],
+]) for (const direction of ['sheet-to-base','base-to-sheet']) test(`Attachment filenames: ${direction} preserves bytes and extension for ${label}`,t=>{
+ const f=fixture(t,direction),token='token-long-name';f.data.filenameByteLimit=255;
+ if(direction==='sheet-to-base')f.data.values=[['Invoice', [{fileToken:token,name}]]];
+ else f.data.records=[{record_id:'rec-long-name',fields:{Title:'Invoice',Files:[{file_token:token,name}]}}];
+ f.update();succeeds(f.run());
+ const file=direction==='sheet-to-base'?f.calls().find(c=>c.args[1]==='+record-upload-attachment').file:null;
+ const receipt=direction==='base-to-sheet'?exportReceipt(f,'rec-long-name',token):null;
+ const local=direction==='sheet-to-base'?file.name:path.basename(receipt.path).replace(/^1-/,'');
+ assert(local.endsWith('.pdf'));assert(Buffer.byteLength(local)<=180);assert(Buffer.byteLength(local.normalize('NFD'))<=180);
+ assert(!/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u.test(local));
+ assert.equal(direction==='sheet-to-base'?file.content:fs.readFileSync(receipt.path,'utf8'),pdf(token));
+ if(label.startsWith('ordinary')||label==='multiple dots')assert.equal(local,name);
+ const saved=direction==='sheet-to-base'?f.state().rows['2'].uploadedTokens[token]:receipt;
+ assert.equal(saved.name,name.replace(/[\\/:*?"<>|]/g,'_').slice(0,180),'checkpoint identity remains compatible');
+ const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+for(const legacyDirectory of [false,true])test(`Attachment filenames: verified long-name legacy download is copied without remote effects (${legacyDirectory?'old directory':'current directory'})`,t=>{
+ const f=fixture(t),name='中文'.repeat(32)+'.pdf',token='token-long-legacy';
+ f.data.records=[{record_id:'rec-long-legacy',fields:{Title:'Invoice',Files:[{file_token:token,name}]}}];f.update();succeeds(f.run());
+ const state=f.state(),receipt=state.records['rec-long-legacy'].downloadedTokens[token],first=receipt.path;
+ const directory=legacyDirectory?path.join(f.root,'downloads','rec-long-legacy'):path.dirname(first);fs.mkdirSync(directory,{recursive:true});
+ const old=path.join(directory,`1-${name}`);fs.renameSync(first,old);receipt.path=old;fs.writeFileSync(path.join(f.root,'state.json'),JSON.stringify(state));
+ const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+ const after=exportReceipt(f,'rec-long-legacy',token);assert.notEqual(after.path,old);assert.equal(fs.readFileSync(after.path,'utf8'),pdf(token));assert.equal(fs.readFileSync(old,'utf8'),pdf(token));
+ assert.deepEqual(f.state().resume,state.resume);assert.equal(after.downloadedAt,receipt.downloadedAt);
 });

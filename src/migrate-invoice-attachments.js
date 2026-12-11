@@ -532,7 +532,10 @@ function extractAttachments(value, { richText, label = "selected attachment cell
       }
       return 1;
     }
-    const attachment = { token, name: sanitizeName(name || `${token}.pdf`) };
+    const fullName = name || `${token}.pdf`;
+    const attachment = { token, name: sanitizeName(fullName) };
+    const localName = localAttachmentName(fullName);
+    if (localName !== attachment.name) attachment.localName = localName;
     if (size !== undefined) attachment.size = size;
     seen.set(token, attachment);
     found.push(attachment);
@@ -591,6 +594,28 @@ function extractAttachments(value, { richText, label = "selected attachment cell
 
 function sanitizeName(name) {
   return String(name).replace(/[\\/:*?"<>|]/g, "_").slice(0, 180);
+}
+
+// Keep the historical plan/receipt name unchanged. Only physical filenames
+// need a byte budget, including macOS's decomposed Unicode representation.
+function localAttachmentName(name) {
+  const original = String(name).replace(/[\\/:*?"<>|]/g, "_");
+  const safe = Array.from(original, character => {
+    const code = character.codePointAt(0);
+    return code >= 0xD800 && code <= 0xDFFF ? "_" : character;
+  }).join("");
+  const bytes = text => Math.max(Buffer.byteLength(text), Buffer.byteLength(text.normalize("NFD")));
+  if (safe === original && bytes(safe) <= 180) return safe;
+  const extension = path.extname(safe);
+  const keptExtension = bytes(extension) <= 20 ? extension : "";
+  const suffix = `--${crypto.createHash("sha256").update(original).digest("hex").slice(0, 12)}${keptExtension}`;
+  const stem = keptExtension ? safe.slice(0, -keptExtension.length) : safe;
+  let shortened = "";
+  for (const character of stem) {
+    if (bytes(shortened + character + suffix) > 180) break;
+    shortened += character;
+  }
+  return shortened + suffix;
 }
 
 function renderTemplate(template, rowNumber) {
@@ -830,7 +855,7 @@ function migrateRowsLocked(rows, args, stateFile) {
         console.log(`Row ${row.rowNumber} attachment ${index + 1}/${row.attachments.length}: already uploaded, skipping`);
         continue;
       }
-      const localFile = `${row.rowNumber}-${attachment.name}`;
+      const localFile = `${row.rowNumber}-${attachment.localName || attachment.name}`;
       const destination = path.join(tempRoot, localFile);
       const temporary = `.${localFile}.partial-${crypto.randomBytes(8).toString("hex")}`;
       const temporaryPath = path.join(tempRoot, temporary);
@@ -853,7 +878,7 @@ function migrateRowsLocked(rows, args, stateFile) {
         // Link from this process's unique download before publishing the shared
         // cache name, which another independent migration may replace.
         uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
-        const trimmedName = attachment.name.trim();
+        const trimmedName = (attachment.localName || attachment.name).trim();
         const uploadName = !trimmedName || trimmedName === "." || trimmedName === ".."
           ? `attachment-${index + 1}.pdf` : trimmedName;
         const uploadFile = path.join(uploadDirectory, uploadName);
@@ -1118,7 +1143,7 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
 
     for (let index = 0; index < row.attachments.length; index += 1) {
       const attachment = row.attachments[index];
-      const localFile = `${index + 1}-${attachment.name}`;
+      const localFile = `${index + 1}-${attachment.localName || attachment.name}`;
       const destination = path.join(recordDir, localFile);
       const saved = recordState.downloadedTokens[attachment.token];
       if (downloadIsCurrent(saved, destination, attachment.size)) {
@@ -1131,8 +1156,10 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       let receipt;
       let reused = false;
       try {
-        const legacy = legacyDir ? path.join(legacyDir, localFile) : null;
-        if (legacy && downloadIsCurrent(saved, legacy, attachment.size)) {
+        const historicalFile = `${index + 1}-${attachment.name}`;
+        const legacy = [path.join(recordDir, historicalFile), legacyDir && path.join(legacyDir, historicalFile)]
+          .find(file => file && downloadIsCurrent(saved, file, attachment.size));
+        if (legacy) {
           console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: copying verified legacy download ${attachment.name}`);
           fs.copyFileSync(legacy, temporaryPath, fs.constants.COPYFILE_EXCL);
           receipt = fileReceipt(temporaryPath, attachment.size);
