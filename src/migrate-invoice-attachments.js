@@ -155,6 +155,7 @@ async function askYesNo(prompter, label, defaultValue = false) {
 }
 
 function runLark(args, options = {}) {
+  const command = `lark-cli ${args.slice(0, 2).join(" ")}`;
   const result = spawnSync("lark-cli", args, {
     cwd: options.cwd || process.cwd(),
     encoding: "utf8",
@@ -164,7 +165,14 @@ function runLark(args, options = {}) {
   });
 
   if (result.error?.code === "ETIMEDOUT") {
-    throw new Error(`lark-cli ${args.slice(0, 2).join(" ")} timed out after ${commandTimeoutSeconds}s; inspect migration progress before retrying writes`);
+    throw new Error(`${command} timed out after ${commandTimeoutSeconds}s; inspect migration progress before retrying writes`);
+  }
+
+  if (result.error) {
+    // Error messages and CLI output may echo arguments, field values or paths.
+    const code = ["ENOENT", "EACCES", "ENOBUFS"].includes(result.error.code)
+      ? result.error.code : "execution error";
+    throw new Error(`${command} failed (${code}); inspect migration progress before retrying writes`);
   }
 
   const stdout = result.stdout ? result.stdout.trim() : "";
@@ -172,12 +180,13 @@ function runLark(args, options = {}) {
   const parsed = parseJson(stdout) || parseJson(stderr);
 
   if (result.status !== 0 || parsed?.ok === false) {
-    const message = parsed?.error?.message || stderr || stdout || `exit ${result.status}`;
-    throw new Error(`lark-cli ${args.join(" ")} failed: ${message}`);
+    const status = result.signal ? `signal ${result.signal}` : `exit ${result.status}`;
+    const response = parsed?.ok === false ? "; response reported ok=false" : "";
+    throw new Error(`${command} failed (${status}${response}); inspect migration progress before retrying writes`);
   }
 
   if (!options.allowEmpty && !stdout) {
-    throw new Error(`lark-cli ${args.join(" ")} returned empty output`);
+    throw new Error(`${command} returned empty output; inspect migration progress before retrying writes`);
   }
 
   return parsed || stdout;

@@ -24,6 +24,10 @@ log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),J
 const replies=data.commandReplies||{},replyKey=args[1]+':'+(args.includes('--offset')?option('--offset'):'');
 const reply=Object.hasOwn(replies,replyKey)?replies[replyKey]:replies[args[1]];
 if(reply){
+ if(Object.hasOwn(reply,'rawStdout'))process.stdout.write(reply.rawStdout);
+ if(Object.hasOwn(reply,'rawStderr'))process.stderr.write(reply.rawStderr);
+ if(reply.signal)process.kill(process.pid,reply.signal);
+ if(Object.hasOwn(reply,'status'))process.exit(reply.status);
  if(args[1]==='+record-upload-attachment'&&reply.body?.ok===false)fs.writeFileSync(path.join(root,'upload-no-effect.json'),JSON.stringify({callCount:log.length,recordId:option('--record-id')}));
  if(reply.stderr){console.log('synthetic operation log');console.error(JSON.stringify(reply.body));}
  else console.log(JSON.stringify(reply.body));
@@ -1341,7 +1345,7 @@ test('Base download filters the selected field and binds shared tokens to each o
 
 test('Base download failure resumes only unfinished attachments and preserves completed cells',t=>{
   const f=fixture(t);f.data.downloadModes={'token-B':'fail'};f.update();const failed=f.run();refuses(failed);
-  assert.match(failed.stderr,/synthetic download failure/);const completed=f.state().records['rec-A'];assert(completed.complete);
+  assert.match(failed.stderr,/record-download-attachment failed \(exit 2/);const completed=f.state().records['rec-A'];assert(completed.complete);
   assert(!f.state().records['rec-B']?.downloadedTokens['token-B']);
   assert(!exportFiles(path.join(f.root,'downloads')).some(name=>name.includes('.partial-')));
   assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:'A.pdf'});
@@ -1354,7 +1358,7 @@ test('Base download failure resumes only unfinished attachments and preserves co
 
 for(const scenario of ['permission denied','missing attachment metadata'])test(`Base download stops on ${scenario} without a generic fallback`,t=>{
   const f=fixture(t);if(scenario==='permission denied')f.data.downloadMode='denied';else f.data.unavailableTokens=['token-A'];f.update();
-  const result=f.run();refuses(result);assert.match(result.stderr,scenario==='permission denied'?/permission denied/:/missing in Base attachment metadata/);
+  const result=f.run();refuses(result);assert.match(result.stderr,/record-download-attachment failed \(exit 2/);
   assert.equal(baseDownloads(f).length,1);assert.equal(callOption(baseDownloads(f)[0],'--as'),'user');
   assert(!f.calls().some(c=>c.args[1]==='+media-download'||c.args[1]==='+cells-set'));
   assert(!f.state().records?.['rec-A']?.complete);assert(!f.state().records?.['rec-A']?.downloadedTokens['token-A']);
@@ -1434,7 +1438,7 @@ for(const scenario of [
 });
 
 test('Base schema permission failure stops before reading invoices or creating a checkpoint',t=>{
-  const f=fixture(t,'sheet-to-base');f.data.fieldListDenied=true;schemaRefusal(f,[],/field permission denied/);
+  const f=fixture(t,'sheet-to-base');f.data.fieldListDenied=true;schemaRefusal(f,[],/field-list failed \(exit 2/);
   assert.equal(f.calls().length,1);assert.equal(f.calls()[0].args[1],'+field-list');
 });
 
@@ -1911,7 +1915,7 @@ for (const token of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) 
   });
   test(`Receipt keys: a denied forward ${token} download cannot be reported complete`, t => {
     const f = fixture(t, 'sheet-to-base'); identifierSource(f, { token }); f.data.downloadMode = 'denied'; f.update();
-    const result = f.run(); refuses(result); assert.match(result.stderr, /permission denied/);
+    const result = f.run(); refuses(result); assert.match(result.stderr, /media-download failed \(exit 2/);
     assert.equal(f.calls().filter(c => c.args[1] === '+media-download').length, 1);
     assert.equal(f.calls().filter(c => c.args[1] === '+record-upload-attachment').length, 0);
     assert.notEqual(f.state().rows['2'].complete, true);
@@ -2017,7 +2021,7 @@ test('existing record preflight: attachment-free rows need no identifier and val
 for (const stderr of [false,true]) test(`explicit CLI failure: a zero-exit upload rejection is not checkpointed (${stderr ? 'stderr' : 'stdout'})`, t => {
   const f=fixture(t,'sheet-to-base');
   f.data.commandReplies={'+record-upload-attachment':{stderr,body:{ok:false,error:{message:'synthetic upload rejected'}}}};f.update();
-  const result=f.run();refuses(result);assert.match(result.stderr,/synthetic upload rejected/);
+  const result=f.run();refuses(result);assert.match(result.stderr,/record-upload-attachment failed \(exit 0; response reported ok=false/);assert(!result.stderr.includes('synthetic upload rejected'));
   const state=f.state(),recordId=state.rows['2'].recordId;
   assert(recordId);assert.deepEqual(state.rows['2'].uploadedTokens,{});assert.notEqual(state.rows['2'].complete,true);
   assert.equal(f.read('created-records.json').length,1);
@@ -2030,7 +2034,7 @@ for (const later of [false,true]) test(`explicit CLI failure: ${later?'later':'f
   const f=fixture(t);f.data.pageSize=1;
   const offset=later?'1':'0';
   f.data.commandReplies={['+record-list:'+offset]:{body:{ok:false,error:{message:'synthetic read rejected'},data:{records:[f.data.records[later?1:0]],has_more:false}}}};f.update();
-  const result=f.run();refuses(result);assert.match(result.stderr,/synthetic read rejected/);
+  const result=f.run();refuses(result);assert.match(result.stderr,/record-list failed \(exit 0; response reported ok=false/);assert(!result.stderr.includes('synthetic read rejected'));
   assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
   assert(!fs.existsSync(path.join(f.root,'downloads')));
 });
@@ -2417,4 +2421,32 @@ for(const [format,value]of [['records',{value:0}],['matrix',{text:false}]])test(
 for(const value of [0,{value:7}])test(`Wrapped values: unchanged legacy ${JSON.stringify(value)} keeps its completed checkpoint`,t=>{
  const f=fixture(t);f.data.records[0].fields.Title=value;f.update();succeeds(f.run([],{script:legacyWrappedCli(f)}));
  const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+for (const scenario of [
+ {name:'nonzero stderr',reply:{rawStderr:'PRIVATE_RESPONSE_VALUE',status:2},expected:/exit 2/},
+ {name:'nonzero stdout',reply:{rawStdout:'PRIVATE_RESPONSE_VALUE',status:3},expected:/exit 3/},
+ {name:'JSON rejection',reply:{body:{ok:false,error:{code:403,message:'PRIVATE_RESPONSE_VALUE'}}},expected:/response reported ok=false/},
+ {name:'JSON rejection on stderr',reply:{stderr:true,body:{ok:false,error:{code:'PRIVATE_RESPONSE_VALUE',message:'PRIVATE_RESPONSE_VALUE'}}},expected:/response reported ok=false/},
+ {name:'signal exit',reply:{signal:'SIGTERM'},expected:/SIGTERM/},
+]) test(`safe CLI diagnostic: ${scenario.name} hides command values and raw response`,t=>{
+ const f=fixture(t,'sheet-to-base');f.data.values[0][0]='PRIVATE_FIELD_VALUE';
+ f.data.commandReplies={'+record-batch-create':scenario.reply};f.update();
+ const result=f.run();refuses(result);
+ assert.match(result.stderr,/lark-cli base \+record-batch-create/);assert.match(result.stderr,scenario.expected);
+ for(const privateValue of ['PRIVATE_FIELD_VALUE','PRIVATE_RESPONSE_VALUE','base-fixture','table-fixture','--json','create_records'])assert(!result.stderr.includes(privateValue),result.stderr);
+ const state=f.state();assert(state.unconfirmedCreation);assert.equal(state.resume.version,2);
+ assert.equal(f.calls().filter(c=>c.args[1]==='+record-batch-create').length,1);
+ assert(!f.calls().some(c=>c.args[1]==='+record-upload-attachment'));
+ const before=f.calls().length;refuses(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+test('safe CLI diagnostic: empty read output hides selected resource values',t=>{
+ const f=fixture(t);f.data.commandReplies={'+record-list':{rawStdout:'',status:0}};f.update();const result=f.run();refuses(result);
+ assert.match(result.stderr,/lark-cli base \+record-list returned empty output/);
+ assert(!result.stderr.includes('base-fixture'));assert(!result.stderr.includes('table-fixture'));assert.deepEqual(mutations(f.calls()),[]);
+});
+test('safe CLI diagnostic: missing executable has a useful local error code',t=>{
+ const f=fixture(t);fs.unlinkSync(path.join(f.root,'fake-bin','lark-cli'));const result=f.run();refuses(result);
+ assert.match(result.stderr,/lark-cli base \+record-list/);assert.match(result.stderr,/ENOENT/);
+ assert(!result.stderr.includes('base-fixture'));assert(!result.stderr.includes(f.root));assert.deepEqual(f.calls(),[]);
 });
