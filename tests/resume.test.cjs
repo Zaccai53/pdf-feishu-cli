@@ -1497,6 +1497,92 @@ function referenceOption(f, name, value) {
   if (index >= 0) f.args.splice(index, 2);
   if (value !== undefined) f.args.push(flag, value);
 }
+
+const attachmentValueCases = [
+  ['name without token', [{ name: 'missing.pdf' }]],
+  ['empty token', [{ file_token: '', name: 'missing.pdf' }]],
+  ['non-string token', [{ file_token: 123, name: 'missing.pdf' }]],
+  ['conflicting token aliases', [{ file_token: 'token-A', fileToken: 'token-other', name: 'A.pdf' }]],
+  ['filename containing NUL', [{ file_token: 'token-A', name: 'invalid\0.pdf' }]],
+  ['unrecognized object', { unsupported: 'not an attachment' }],
+  ['nonempty filename string', 'missing.pdf'],
+  ['false scalar', false],
+  ['zero scalar', 0],
+  ['valid and missing-token entries', [{ file_token: 'token-A', name: 'A.pdf' }, { name: 'missing.pdf' }]],
+  ['null entry in a nonempty list', [{ file_token: 'token-A', name: 'A.pdf' }, null]],
+];
+
+function attachmentSource(f, value) {
+  if (f.data.direction === 'sheet-to-base') f.data.values[0][1] = value;
+  else f.data.records = [{ record_id: 'rec-A', fields: { Title: 'Invoice A', Files: value } }];
+  f.update();
+}
+
+function noAttachmentWrites(f, result) {
+  refuses(result); assert.match(result.stderr, /Invalid attachment data/);
+  assert.equal(mutations(f.calls()).length, 0);
+  for (const name of ['state.json', 'downloads', 'cache']) assert(!fs.existsSync(path.join(f.root, name)), name);
+}
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) {
+  for (const [name, value] of attachmentValueCases) test(`attachment preflight: ${direction} refuses ${name} before any migration work`, t => {
+    const f = fixture(t, direction); attachmentSource(f, value);
+    noAttachmentWrites(f, f.run());
+    assert.match(f.run(['--dry-run']).stderr, /Invalid attachment data/);
+    assert.equal(mutations(f.calls()).length, 0);
+  });
+
+  test(`attachment preflight: a malformed later ${direction} row stops the earlier valid row`, t => {
+    const f = fixture(t, direction);
+    if (direction === 'sheet-to-base') {
+      f.data.values.push(['Invoice B', [{ name: 'missing.pdf' }]]);
+      f.args[f.args.indexOf('--range') + 1] = 'A2:B3';
+    } else f.data.records[1].fields.Files = [{ name: 'missing.pdf' }];
+    f.update(); noAttachmentWrites(f, f.run());
+    assert.match(f.run().stderr, direction === 'sheet-to-base' ? /Sheet B3/ : /Record rec-B/);
+  });
+
+  test(`attachment preflight: an invalid ${direction} source retains an existing checkpoint verbatim`, t => {
+    const f = fixture(t, direction); succeeds(f.run());
+    const before = fs.readFileSync(path.join(f.root, 'state.json')), count = f.calls().length;
+    attachmentSource(f, [{ name: 'missing.pdf' }]); const result = f.run();
+    refuses(result); assert.match(result.stderr, /Invalid attachment data/);
+    assert.equal(mutations(f.calls().slice(count)).length, 0);
+    assert.deepEqual(fs.readFileSync(path.join(f.root, 'state.json')), before);
+  });
+
+  test(`attachment preflight: recognized legacy wrappers retain names and deduplicate tokens (${direction})`, t => {
+    const f = fixture(t, direction);
+    const value = { metadata: 'display only', attachments: [{ fileTokenId: 'token-A', fileName: 'A.pdf' }, { attachment_token: 'token-A', attachment_name: 'A.pdf' }] };
+    if (direction === 'sheet-to-base') attachmentSource(f, value);
+    else { f.data.records = [f.data.records[0]]; f.data.listOutput = { data: { records: [{ record_id: 'rec-A', fields: { Title: 'Invoice A', Files: value } }], has_more: false } }; f.update(); }
+    succeeds(f.run());
+    const downloads = f.calls().filter(c => ['+media-download', '+record-download-attachment'].includes(c.args[1]));
+    assert.equal(downloads.length, 1);
+    if (direction === 'base-to-sheet') assert.equal(f.read('cells.json').B2, 'A.pdf');
+  });
+
+  test(`attachment preflight: empty ${direction} cells remain empty and valid`, t => {
+    for (const value of [null, '', [], { attachments: [] }]) {
+      const f = fixture(t, direction); attachmentSource(f, value); succeeds(f.run());
+      assert.equal(f.calls().filter(c => ['+media-download', '+record-download-attachment', '+record-upload-attachment', '+record-batch-create'].includes(c.args[1])).length, 0);
+      if (direction === 'base-to-sheet') assert.equal(f.read('cells.json').B2, '');
+    }
+  });
+}
+
+test('attachment preflight: Sheet display text and rich-text attachments describe one complete cell', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.typedCells = true;
+  f.data.values = [[{ value: 'Invoice A' }, { value: 'A.pdf', rich_text: [{ type: 'text', text: '附件：' }, { type: 'attachment', attachment_token: 'token-A', attachment_name: 'A.pdf' }] }]];
+  f.update(); succeeds(f.run());
+  assert.equal(f.calls().filter(c => c.args[1] === '+record-upload-attachment').length, 1);
+});
+
+test('attachment preflight: a missing rich-text token cannot be hidden by a valid Sheet value', t => {
+  const f = fixture(t, 'sheet-to-base'); f.data.typedCells = true;
+  f.data.values = [[{ value: 'Invoice A' }, { value: [{ fileToken: 'token-A', name: 'A.pdf' }], rich_text: [{ type: 'attachment', attachment_name: 'missing.pdf' }] }]];
+  f.update(); noAttachmentWrites(f, f.run());
+});
 const sheetReference = 'https://example.feishu.cn/sheets/sheet-fixture';
 const baseReference = 'https://example.feishu.cn/base/base-fixture';
 function referenceUrls(f) {

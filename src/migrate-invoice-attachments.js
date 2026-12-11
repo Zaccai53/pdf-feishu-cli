@@ -513,43 +513,68 @@ function isWritableBaseField(field) {
   ].includes(type);
 }
 
-function extractAttachments(value) {
+function extractAttachments(value, { richText, label = "selected attachment cell", sheet = false } = {}) {
   const found = [];
   const seen = new Set();
   const tokenKeys = new Set(["file_token", "fileToken", "token", "fileTokenId", "attachment_token"]);
   const nameKeys = new Set(["name", "file_name", "fileName", "title", "text", "attachment_name"]);
+  const wrappers = new Set(["attachments", "attachment", "files", "file", "items", "data", "value", "rich_text", "content"]);
+  const bareToken = text => /^[A-Za-z][A-Za-z0-9_-]{20,}$/.test(text);
+  const fail = detail => { throw new Error(`Invalid attachment data at ${label}: ${detail}; no migration writes were performed`); };
+  let displayText = false;
 
   function add(token, name) {
-    if (!token || seen.has(token)) return;
+    if (seen.has(token)) return 1;
     seen.add(token);
     found.push({ token, name: sanitizeName(name || `${token}.pdf`) });
+    return 1;
   }
 
-  function visit(node) {
-    if (!node) return;
+  function visit(node, { listItem = false, display = false } = {}) {
+    if (node == null || (typeof node === "string" && !node.trim())) {
+      if (listItem) fail("an attachment list contains an empty entry");
+      return 0;
+    }
     if (typeof node === "string") {
       const text = node.trim();
-      if (/^[A-Za-z][A-Za-z0-9_-]{20,}$/.test(text)) add(text);
-      return;
+      if (bareToken(text)) return add(text);
+      if (display) { displayText = true; return 0; }
+      fail("nonempty text does not identify a downloadable attachment");
     }
     if (Array.isArray(node)) {
-      node.forEach(visit);
-      return;
+      return node.reduce((count, item) => count + visit(item, { listItem: true }), 0);
     }
     if (typeof node === "object") {
-      const token = node.file_token || node.fileToken || node.token || node.fileTokenId || node.attachment_token;
-      const name = node.attachment_name || node.name || node.file_name || node.fileName || node.title || node.text;
-      if (token) {
-        add(String(token), name ? String(name) : undefined);
-        return;
+      const tokens = [...tokenKeys].filter(key => Object.hasOwn(node, key)).map(key => node[key]);
+      if (tokens.length) {
+        if (tokens.some(token => typeof token !== "string" || !token.trim() || token !== token.trim() || /[\u0000-\u001f\u007f]/.test(token))) fail("attachment token must be a nonempty string");
+        if (new Set(tokens).size !== 1) fail("attachment token aliases disagree");
+        const name = node.attachment_name || node.name || node.file_name || node.fileName || node.title || node.text;
+        if (name && (typeof name !== "string" || name.includes("\0"))) fail("attachment filename is not usable");
+        return add(tokens[0], name);
       }
+      // Sheets can return display-only text beside typed file segments. It
+      // cannot establish an empty attachment cell on its own.
+      if (sheet && ["text", "link"].includes(node.type) && typeof node.text === "string"
+        && !["attachment_name", "file_name", "fileName", "name"].some(key => Object.hasOwn(node, key))) {
+        if (node.text.trim()) displayText = true;
+        return 0;
+      }
+      let count = 0;
       for (const [key, child] of Object.entries(node)) {
-        if (!tokenKeys.has(key) && !nameKeys.has(key)) visit(child);
+        if (nameKeys.has(key)) continue;
+        if (wrappers.has(key) || (child && typeof child === "object")) count += visit(child);
       }
+      if (count) return count;
+      if (Object.keys(node).length && Object.keys(node).every(key => wrappers.has(key))) return 0;
+      fail("an attachment object has no recognizable token");
     }
+    fail("unsupported attachment value");
   }
 
-  visit(value);
+  visit(value, { display: sheet });
+  visit(richText);
+  if (!found.length && displayText) fail("display text has no corresponding attachment token");
   return found;
 }
 
@@ -575,7 +600,9 @@ function buildRows(values, args, rangeInfo, fieldMap) {
 
   return values.map(({ cells: row, rowNumber }) => {
     const attachmentCell = row[attachmentIndex];
-    const attachments = extractAttachments([attachmentCell.value, attachmentCell.rich_text]);
+    const attachments = extractAttachments(attachmentCell.value, {
+      richText: attachmentCell.rich_text, sheet: true, label: `Sheet ${sourceColumnLetter(attachmentIndex, rangeInfo)}${rowNumber}`,
+    });
     const cells = Object.create(null);
     for (const [srcCol, baseField] of Object.entries(fieldMap)) {
       cells[baseField] = normalizeCell(sheetCellValue(row[sourceIndex(srcCol, rangeInfo)]));
@@ -972,7 +999,9 @@ function buildReverseRows(baseRows, args, fieldMap) {
   const firstRow = Number(args["sheet-start-row"] || 2);
   if (baseRows.length && !Number.isSafeInteger(firstRow + baseRows.length - 1)) throw new Error("Sheet starting row exceeds safe row arithmetic");
   return baseRows.map((record, index) => {
-    const attachments = extractAttachments(record.cells[args["base-attachment-field"]]);
+    const attachments = extractAttachments(record.cells[args["base-attachment-field"]], {
+      label: `Record ${record.recordId} field ${args["base-attachment-field"]}`,
+    });
     const sheetCells = {};
     for (const [baseField, sheetCol] of Object.entries(fieldMap)) {
       sheetCells[sheetCol] = valueToSheetText(record.cells[baseField]);
