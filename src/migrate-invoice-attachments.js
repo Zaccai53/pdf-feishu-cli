@@ -1006,6 +1006,15 @@ function writeSheetCell(args, col, rowNumber, value) {
   if (actual !== value) throw new Error(`Sheet readback mismatch at ${col}${rowNumber}; this cell was not checkpointed. Review the target before retrying.`);
 }
 
+function reverseRecordDirectory(args, recordId) {
+  const source = [args["base-token"], args["table-id"], args["base-attachment-field"], recordId];
+  const identity = crypto.createHash("sha256").update(JSON.stringify(source)).digest("hex");
+  // Preserve a recognizable label, but let the exact source identity determine
+  // uniqueness even on case-insensitive or Unicode-normalizing filesystems.
+  const label = recordId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "record";
+  return `${label}--${identity}`;
+}
+
 function migrateReverseRows(rows, args) {
   const stateFile = path.resolve(args["state-file"] || defaultReverseStateFile(args));
   return withStateLock(stateFile, () => migrateReverseRowsLocked(rows, args, stateFile));
@@ -1023,49 +1032,67 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
     const recordState = Object.hasOwn(state.records, row.recordId) ? state.records[row.recordId] : { downloadedTokens: {}, writtenCells: {} };
     recordState.downloadedTokens ||= {};
     recordState.writtenCells ||= {};
+    const recordDir = path.join(downloadRoot, reverseRecordDirectory(args, row.recordId));
+    const legacyName = sanitizeName(row.recordId);
+    const legacyDir = legacyName && ![".", ".."].includes(legacyName.trim()) && !legacyName.includes("\0")
+      ? path.join(downloadRoot, legacyName) : null;
 
     for (let index = 0; index < row.attachments.length; index += 1) {
       const attachment = row.attachments[index];
-      const recordDir = path.join(downloadRoot, sanitizeName(row.recordId));
       const localFile = `${index + 1}-${attachment.name}`;
       const destination = path.join(recordDir, localFile);
-      if (downloadIsCurrent(recordState.downloadedTokens[attachment.token], destination)) {
+      const saved = recordState.downloadedTokens[attachment.token];
+      if (downloadIsCurrent(saved, destination)) {
         console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: already downloaded, skipping`);
         continue;
       }
       fs.mkdirSync(recordDir, { recursive: true });
       const temporary = `.${localFile}.partial-${crypto.randomBytes(8).toString("hex")}`;
       const temporaryPath = path.join(recordDir, temporary);
-      console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: downloading ${attachment.name}`);
       let receipt;
+      let reused = false;
       try {
-        runLark([
-          "base",
-          "+record-download-attachment",
-          "--as",
-          args.identity,
-          "--base-token",
-          args["base-token"],
-          "--table-id",
-          args["table-id"],
-          "--record-id",
-          row.recordId,
-          "--file-token",
-          attachment.token,
-          "--output",
-          `./${temporary}`,
-          "--overwrite",
-        ], { cwd: recordDir });
-        receipt = fileReceipt(temporaryPath);
+        const legacy = legacyDir ? path.join(legacyDir, localFile) : null;
+        if (legacy && downloadIsCurrent(saved, legacy)) {
+          console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: copying verified legacy download ${attachment.name}`);
+          fs.copyFileSync(legacy, temporaryPath, fs.constants.COPYFILE_EXCL);
+          receipt = fileReceipt(temporaryPath);
+          reused = receipt.size === saved.size && receipt.sha256 === saved.sha256;
+          // An older process may replace the legacy path between validation
+          // and copying. Only the verified copy can become the new receipt.
+          if (!reused) { fs.unlinkSync(temporaryPath); receipt = undefined; }
+        }
+        if (!receipt) {
+          console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: downloading ${attachment.name}`);
+          runLark([
+            "base",
+            "+record-download-attachment",
+            "--as",
+            args.identity,
+            "--base-token",
+            args["base-token"],
+            "--table-id",
+            args["table-id"],
+            "--record-id",
+            row.recordId,
+            "--file-token",
+            attachment.token,
+            "--output",
+            `./${temporary}`,
+            "--overwrite",
+          ], { cwd: recordDir });
+          receipt = fileReceipt(temporaryPath);
+        }
         fs.renameSync(temporaryPath, destination);
       } finally {
         try { fs.unlinkSync(temporaryPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       recordState.downloadedTokens[attachment.token] = {
+        ...(reused ? saved : {}),
         name: attachment.name,
         path: destination,
         ...receipt,
-        downloadedAt: new Date().toISOString(),
+        downloadedAt: reused && saved.downloadedAt ? saved.downloadedAt : new Date().toISOString(),
       };
       state.records[row.recordId] = recordState;
       saveState(stateFile, state);

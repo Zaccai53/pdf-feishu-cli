@@ -186,6 +186,151 @@ function noReverseEffects(f, result) {
   assert.deepEqual(f.read('cells.json'), {});
 }
 
+const exportRecord = (id, token, field = 'Files') => ({ record_id: id, fields: {
+  Title: id, [field]: [{ file_token: token, name: 'invoice.pdf' }],
+} });
+const exportReceipt = (f, id, token) => f.state().records[id].downloadedTokens[token];
+function exportFiles(directory) {
+  if (!fs.existsSync(directory)) return [];
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const file = path.join(directory, entry.name);
+    return entry.isDirectory() ? exportFiles(file) : [file];
+  });
+}
+function legacyExportLayout(f) {
+  // The 0.1.17 layout is a baseline fixture, independent of the new layout.
+  const state = f.state(), files = [];
+  for (const [id, record] of Object.entries(state.records || {})) for (const receipt of Object.values(record.downloadedTokens)) {
+    const directory = path.join(f.root, 'downloads', id.replace(/[\\/:*?"<>|]/g, '_').slice(0, 180));
+    const legacy = path.join(directory, path.basename(receipt.path));
+    fs.mkdirSync(directory, { recursive: true });
+    if (path.resolve(receipt.path) !== legacy) fs.renameSync(receipt.path, legacy);
+    receipt.path = legacy; files.push(legacy);
+  }
+  fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
+  return files;
+}
+
+for (const dimension of ['base', 'table', 'attachment field']) test(`Export paths: isolate the same record across ${dimension} sources`, t => {
+  const a = fixture(t), b = fixture(t);
+  a.data.records = [exportRecord('recSameRecord', 'token-A')];
+  b.data.records = [exportRecord('recSameRecord', 'token-B', dimension === 'attachment field' ? 'OtherFiles' : 'Files')];
+  if (dimension === 'base') { b.data.expectedBaseToken = 'other-base'; setOption(b, '--base-token', 'other-base'); }
+  if (dimension === 'table') { b.data.expectedTableId = 'other-table'; setOption(b, '--table-id', 'other-table'); }
+  if (dimension === 'attachment field') setOption(b, '--base-attachment-field', 'OtherFiles');
+  setOption(b, '--download-dir', path.join(a.root, 'downloads')); a.update(); b.update();
+  succeeds(a.run()); succeeds(b.run());
+  const first = exportReceipt(a, 'recSameRecord', 'token-A'), second = exportReceipt(b, 'recSameRecord', 'token-B');
+  assert.notEqual(first.path, second.path);
+  assert.equal(fs.readFileSync(first.path, 'utf8'), pdf('token-A'));
+  assert.equal(fs.readFileSync(second.path, 'utf8'), pdf('token-B'));
+  for (const f of [a, b]) { const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []); }
+});
+
+test('Export paths: concurrent attachment-field exports retain both owning files', async t => {
+  const a = fixture(t), b = fixture(t);
+  a.data.records = [exportRecord('recSameRecord', 'token-A')]; b.data.records = [exportRecord('recSameRecord', 'token-B', 'OtherFiles')];
+  setOption(b, '--base-attachment-field', 'OtherFiles'); setOption(b, '--download-dir', path.join(a.root, 'downloads')); a.update(); b.update();
+  const gate = gatePreload(a, '+record-download-attachment'), running = a.start([], { preload: gate.preload });
+  let completed;
+  try { await waitForFile(gate.ready); succeeds(b.run()); }
+  finally { fs.writeFileSync(gate.release, 'release'); completed = await running.done; }
+  succeeds(completed);
+  assert.equal(fs.readFileSync(exportReceipt(a, 'recSameRecord', 'token-A').path, 'utf8'), pdf('token-A'));
+  assert.equal(fs.readFileSync(exportReceipt(b, 'recSameRecord', 'token-B').path, 'utf8'), pdf('token-B'));
+});
+
+for (const [name, ids] of [
+  ['case-sensitive opaque IDs', ['recAaBbCcDd', 'recaAbBcCdD']],
+  ['IDs sharing the old sanitized name', ['rec/A', 'rec:A']],
+]) test(`Export paths: preserve distinct files for ${name}`, t => {
+  const f = fixture(t); f.data.records = ids.map((id, i) => exportRecord(id, `token-${i}`)); f.update(); succeeds(f.run());
+  const files = ids.map((id, i) => exportReceipt(f, id, `token-${i}`).path);
+  assert.notEqual(files[0].normalize('NFC').toLowerCase(), files[1].normalize('NFC').toLowerCase());
+  files.forEach((file, i) => assert.equal(fs.readFileSync(file, 'utf8'), pdf(`token-${i}`)));
+  const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+test('Export paths: dot record IDs cannot place files above the download directory', t => {
+  const f = fixture(t); f.data.records = ['.', '..'].map((id, i) => exportRecord(id, `token-${i}`)); f.update(); succeeds(f.run());
+  for (const [i, id] of ['.', '..'].entries()) {
+    const file = exportReceipt(f, id, `token-${i}`).path, relative = path.relative(path.join(f.root, 'downloads'), file);
+    assert(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+    assert.equal(fs.readFileSync(file, 'utf8'), pdf(`token-${i}`));
+  }
+});
+
+test('Export paths: reuse verified completed legacy downloads without remote effects', t => {
+  const f = fixture(t); succeeds(f.run()); const legacy = legacyExportLayout(f), beforeState = f.state(), before = f.calls().length;
+  succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  const after = f.state(); assert.deepEqual(after.resume, beforeState.resume);
+  for (const [id, token] of [['rec-A', 'token-A'], ['rec-B', 'token-B']]) {
+    const receipt = after.records[id].downloadedTokens[token];
+    assert.notEqual(receipt.path, beforeState.records[id].downloadedTokens[token].path);
+    assert.equal(receipt.downloadedAt, beforeState.records[id].downloadedTokens[token].downloadedAt);
+    assert.equal(fs.readFileSync(receipt.path, 'utf8'), pdf(token));
+  }
+  legacy.forEach((file, i) => assert.equal(fs.readFileSync(file, 'utf8'), pdf(`token-${i ? 'B' : 'A'}`)));
+});
+
+test('Export paths: partial legacy progress only downloads its unfinished attachment', t => {
+  const f = fixture(t); f.data.downloadModes = { 'token-B': 'fail' }; f.update(); refuses(f.run());
+  const [legacy] = legacyExportLayout(f); delete f.data.downloadModes; f.update(); const before = f.calls().length;
+  succeeds(f.run()); const calls = f.calls().slice(before);
+  assert.deepEqual(calls.filter(c => c.args[1] === '+record-download-attachment').map(c => callOption(c, '--file-token')), ['token-B']);
+  assert(!calls.some(c => c.args[1] === '+cells-set' && ['A2', 'B2'].includes(callOption(c, '--range'))));
+  assert.notEqual(exportReceipt(f, 'rec-A', 'token-A').path, legacy);
+});
+
+test('Export paths: repair a mismatched legacy file without replacing it', t => {
+  const f = fixture(t); succeeds(f.run()); const [legacy] = legacyExportLayout(f); fs.writeFileSync(legacy, 'another export owns these bytes'); const before = f.calls().length;
+  succeeds(f.run()); const calls = f.calls().slice(before);
+  assert.deepEqual(calls.filter(c => c.args[1] === '+record-download-attachment').map(c => callOption(c, '--file-token')), ['token-A']);
+  assert.equal(fs.readFileSync(legacy, 'utf8'), 'another export owns these bytes');
+  assert.equal(fs.readFileSync(exportReceipt(f, 'rec-A', 'token-A').path, 'utf8'), pdf('token-A'));
+});
+
+test('Export paths: legacy symlinks remain untouched while a fresh regular file is downloaded', t => {
+  const f = fixture(t); succeeds(f.run()); const [legacy] = legacyExportLayout(f), outside = path.join(f.root, 'owned-sentinel');
+  fs.writeFileSync(outside, pdf('token-A')); fs.unlinkSync(legacy); fs.symlinkSync(outside, legacy);
+  succeeds(f.run()); assert(fs.lstatSync(legacy).isSymbolicLink()); assert.equal(fs.readFileSync(outside, 'utf8'), pdf('token-A'));
+  assert(fs.lstatSync(exportReceipt(f, 'rec-A', 'token-A').path).isFile());
+});
+
+test('Export paths: recheck the copied bytes if a legacy path changes during reuse', t => {
+  const f = fixture(t); succeeds(f.run()); const [legacy] = legacyExportLayout(f), preload = path.join(f.root, 'copy-race.cjs'), marker = path.join(f.root, 'copy-race-entered');
+  fs.writeFileSync(preload, `const fs=require('node:fs'),copy=fs.copyFileSync;fs.copyFileSync=function(source,...args){if(source===${JSON.stringify(legacy)}){fs.writeFileSync(${JSON.stringify(marker)},'entered');fs.writeFileSync(source,'another export replaced the legacy file');}return copy.call(this,source,...args);};`);
+  const before = f.calls().length; succeeds(f.run([], { preload })); assert(fs.existsSync(marker));
+  assert.equal(f.calls().slice(before).filter(c => c.args[1] === '+record-download-attachment').length, 1);
+  assert.equal(fs.readFileSync(exportReceipt(f, 'rec-A', 'token-A').path, 'utf8'), pdf('token-A'));
+  assert.equal(fs.readFileSync(legacy, 'utf8'), 'another export replaced the legacy file');
+});
+
+test('Export paths: a failed legacy copy retains the checkpoint and cleans its partial file', t => {
+  const f = fixture(t); succeeds(f.run()); const [legacy] = legacyExportLayout(f), checkpoint = fs.readFileSync(path.join(f.root, 'state.json'), 'utf8');
+  const preload = path.join(f.root, 'copy-failure.cjs'); fs.writeFileSync(preload, `const fs=require('node:fs');fs.copyFileSync=function(_source,destination){fs.writeFileSync(destination,'partial');throw Object.assign(Error('synthetic copy ENOSPC'),{code:'ENOSPC'});};`);
+  const before = f.calls().length, result = f.run([], { preload }); refuses(result); assert.match(result.stderr, /synthetic copy ENOSPC/);
+  assert.equal(fs.readFileSync(path.join(f.root, 'state.json'), 'utf8'), checkpoint); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  assert(!exportFiles(path.join(f.root, 'downloads')).some(file => file.includes('.partial-')));
+  assert.equal(fs.readFileSync(legacy, 'utf8'), pdf('token-A'));
+  const retry = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(retry)), []);
+});
+
+test('Export paths: receipt paths outside the expected old directory are not adopted', t => {
+  const f = fixture(t); succeeds(f.run()); legacyExportLayout(f); const sentinel = path.join(f.root, 'owned-private-file'); fs.writeFileSync(sentinel, 'not an attachment');
+  const state = f.state(); Object.assign(state.records['rec-A'].downloadedTokens['token-A'], { path: sentinel, size: fs.statSync(sentinel).size, sha256: require('node:crypto').createHash('sha256').update(fs.readFileSync(sentinel)).digest('hex') });
+  fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state)); const before = f.calls().length; succeeds(f.run());
+  assert.equal(f.calls().slice(before).filter(c => c.args[1] === '+record-download-attachment').length, 1); assert.equal(fs.readFileSync(sentinel, 'utf8'), 'not an attachment');
+  assert.equal(fs.readFileSync(exportReceipt(f, 'rec-A', 'token-A').path, 'utf8'), pdf('token-A'));
+});
+
+test('Export paths: target sheet and caller identity do not change the source directory', t => {
+  const a = fixture(t), b = fixture(t); a.data.records = [a.data.records[0]]; b.data.records = [b.data.records[0]]; a.update(); b.update();
+  setOption(b, '--download-dir', path.join(a.root, 'downloads')); setOption(b, '--sheet-id', 'other-target'); b.args.push('--identity', 'bot');
+  succeeds(a.run()); succeeds(b.run()); assert.equal(exportReceipt(a, 'rec-A', 'token-A').path, exportReceipt(b, 'rec-A', 'token-A').path);
+  assert.equal(fs.readFileSync(exportReceipt(a, 'rec-A', 'token-A').path, 'utf8'), pdf('token-A'));
+});
+
 for (const [name, extra] of [
   ['attachment ID', ['--base-attachment-field', 'fld-files']],
   ['ordinary field ID', ['--field-map', '{"fld-title":"A"}']],
@@ -1105,7 +1250,10 @@ for(const identity of ['user','bot'])test(`Base download keeps source scope, sin
   assert.equal(callOption(call,'--table-id'),f.data.expectedTableId);assert.equal(callOption(call,'--record-id'),'rec-A');
   assert.equal(callOption(call,'--file-token'),'token-A');assert.equal(callOption(call,'--as'),identity);
   assert.equal(call.args.filter(x=>x==='--file-token').length,1);assert(!call.args.includes('--token'));
-  assert.equal(fs.realpathSync(call.cwd),fs.realpathSync(path.join(directory,'rec-A')));assert.match(callOption(call,'--output'),/^\.\/\.1-A\.pdf\.partial-/);
+  const savedFile=f.state().records['rec-A'].downloadedTokens['token-A'].path;
+  assert.equal(fs.realpathSync(call.cwd),fs.realpathSync(path.dirname(savedFile)));
+  const relative=path.relative(directory,savedFile);assert(relative&&!relative.startsWith('..')&&!path.isAbsolute(relative));
+  assert.match(callOption(call,'--output'),/^\.\/\.1-A\.pdf\.partial-/);
   assert.equal(fs.readFileSync(f.state().records['rec-A'].downloadedTokens['token-A'].path,'utf8'),pdf('token-A'));
   assert(!f.calls().some(call=>call.args[1]==='+media-download'));
 });
@@ -1129,7 +1277,7 @@ test('Base download failure resumes only unfinished attachments and preserves co
   const f=fixture(t);f.data.downloadModes={'token-B':'fail'};f.update();const failed=f.run();refuses(failed);
   assert.match(failed.stderr,/synthetic download failure/);const completed=f.state().records['rec-A'];assert(completed.complete);
   assert(!f.state().records['rec-B']?.downloadedTokens['token-B']);
-  const directory=path.join(f.root,'downloads','rec-B');assert(!fs.readdirSync(directory).some(name=>name.includes('.partial-')));
+  assert(!exportFiles(path.join(f.root,'downloads')).some(name=>name.includes('.partial-')));
   assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:'A.pdf'});
   delete f.data.downloadModes;f.update();const before=f.calls().length;succeeds(f.run());
   assert.deepEqual(f.state().records['rec-A'],completed);
@@ -1144,7 +1292,7 @@ for(const scenario of ['permission denied','missing attachment metadata'])test(`
   assert.equal(baseDownloads(f).length,1);assert.equal(callOption(baseDownloads(f)[0],'--as'),'user');
   assert(!f.calls().some(c=>c.args[1]==='+media-download'||c.args[1]==='+cells-set'));
   assert(!f.state().records?.['rec-A']?.complete);assert(!f.state().records?.['rec-A']?.downloadedTokens['token-A']);
-  assert.deepEqual(fs.readdirSync(path.join(f.root,'downloads','rec-A')),[]);
+  assert.deepEqual(exportFiles(path.join(f.root,'downloads')),[]);
 });
 
 test('Base download change keeps forward Sheet attachments on the docs route',t=>{
