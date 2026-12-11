@@ -103,7 +103,17 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  records.push(record);fs.writeFileSync(file,JSON.stringify(records));
  const result={record_id_list:[record.record_id]};
  if(Object.hasOwn(data,'ignoredFields'))result.ignored_fields=data.ignoredFields;
- console.log(JSON.stringify(data.createEnvelope?{ok:true,data:result}:result));
+ let reply=data.createEnvelope?{ok:true,data:result}:result;
+ if(Object.hasOwn(data,'creationReply'))reply=data.creationReply;
+ else if(data.creationShape==='direct')reply={record_id:record.record_id};
+ else if(data.creationShape==='records')reply={records:[record]};
+ else if(data.creationShape==='nested metadata')reply={records:[{...record,metadata:{record_id:'unrelated-diagnostic'}}]};
+ else if(data.creationShape==='wrapped records')reply={ok:true,data:{records:[record]}};
+ else if(data.creationShape==='items')reply={items:[record]};
+ else if(data.creationShape==='data array')reply={data:[record]};
+ else if(data.creationShape==='root array')reply=[record];
+ else if(data.creationShape==='same locations')reply={record_id_list:[record.record_id],data:{record_id_list:[record.record_id]}};
+ console.log(JSON.stringify(reply));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
  if(args.includes('--name')){console.error('--name is no longer supported; attachment names come from file basenames');process.exit(2);}
@@ -2021,4 +2031,29 @@ for(const legacyDirectory of [false,true])test(`Attachment filenames: verified l
  const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
  const after=exportReceipt(f,'rec-long-legacy',token);assert.notEqual(after.path,old);assert.equal(fs.readFileSync(after.path,'utf8'),pdf(token));assert.equal(fs.readFileSync(old,'utf8'),pdf(token));
  assert.deepEqual(f.state().resume,state.resume);assert.equal(after.downloadedAt,receipt.downloadedAt);
+});
+
+for(const [label,id]of [['null',null],['false',false],['number',17],['object',{}],['array',[]],['empty',''],['blank','   '],['padded',' rec '],['control','rec\nid']])for(const wrapped of[false,true])test(`Creation receipt: ${wrapped?'wrapped':'bare'} ${label} ID holds the checkpoint before attachments and further creation`,t=>{
+ const f=fixture(t,'sheet-to-base'),body={record_id_list:[id]};f.data.creationReply=wrapped?{ok:true,data:body}:body;f.update();
+ const first=f.run();refuses(first);assert.match(first.stderr,/unconfirmed|creation result/i);assert.equal(f.read('created-records.json').length,1);assert(!f.calls().some(c=>['+media-download','+record-upload-attachment'].includes(c.args[1])));
+ const state=f.state();assert.equal(state.unconfirmedCreation.rowNumber,2);assert.equal(state.resume.version,2);assert.equal(state.rows['2'],undefined);
+ const before=f.calls().length,bytes=fs.readFileSync(path.join(f.root,'state.json'),'utf8');refuses(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.read('created-records.json').length,1);assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),bytes);
+});
+for(const [label,body]of [
+ ['no IDs',{diagnostic:{record_id:'unrelated-record'}}],['empty list',{record_id_list:[]}],['two IDs',{record_id_list:['rec-one','rec-two']}],
+ ['text list',{record_id_list:'rec-one'}],['invalid list hides nested ID',{record_id_list:{record_id:'rec-hidden'}}],['conflicting locations',{record_id_list:['rec-one'],data:{record_id_list:['rec-two']}}],
+])test(`Creation receipt: ${label} cannot become a destination or silently create again`,t=>{
+ const f=fixture(t,'sheet-to-base');f.data.creationReply=body;f.update();refuses(f.run());assert.equal(f.read('created-records.json').length,1);assert(!f.calls().some(c=>['+media-download','+record-upload-attachment'].includes(c.args[1])));assert.equal(f.state().unconfirmedCreation.rowNumber,2);
+ const before=f.calls().length;refuses(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.read('created-records.json').length,1);
+});
+for(const shape of ['direct','records','nested metadata','wrapped records','items','data array','root array','same locations'])test(`Creation receipt: accepted explicit ${shape} shape uses only its actual record ID`,t=>{
+ const f=fixture(t,'sheet-to-base');f.data.creationShape=shape;f.update();succeeds(f.run());const [created]=f.read('created-records.json');assert.equal(f.state().rows['2'].recordId,created.record_id);assert(!Object.hasOwn(f.state(),'unconfirmedCreation'));const upload=f.calls().find(c=>c.args[1]==='+record-upload-attachment');assert.equal(callOption(upload,'--record-id'),created.record_id);
+});
+
+test('Creation receipt: reviewed target ID can resume the same record without creating another',t=>{
+ const f=fixture(t,'sheet-to-base');f.data.creationReply={};f.update();refuses(f.run());const state=f.state(),[created]=f.read('created-records.json');assert.equal(state.resume.version,2);assert.equal(state.unconfirmedCreation.rowNumber,2);
+ // This fixture models an operator who has separately verified the target
+ // fields. Simply clearing the hold without reviewing is not a safe retry.
+ state.rows['2']={recordId:created.record_id,uploadedTokens:{}};delete state.unconfirmedCreation;state.resume.version=1;fs.writeFileSync(path.join(f.root,'state.json'),JSON.stringify(state));
+ const before=f.calls().length;succeeds(f.run());assert.equal(f.read('created-records.json').length,1);assert.equal(f.state().rows['2'].recordId,created.record_id);assert.equal(f.state().rows['2'].complete,true);assert(!f.calls().slice(before).some(c=>c.args[1]==='+record-batch-create'));
 });

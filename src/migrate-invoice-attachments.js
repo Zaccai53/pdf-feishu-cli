@@ -704,9 +704,13 @@ function createRecord(row, args) {
     "--json",
     JSON.stringify(body),
   ]);
-  const ids = extractRecordIds(output);
-  if (ids.length !== 1) {
-    throw new Error(`Created ${ids.length} records for row ${row.rowNumber}; cannot safely continue`);
+  let ids;
+  try { ids = extractRecordIds(output); }
+  catch (error) {
+    // The create command already ran. Do not turn an unusable receipt into
+    // either an attachment destination or permission to create again.
+    error.creationOutcomeUnknown = true;
+    throw error;
   }
   const data = output?.data && !Array.isArray(output.data) ? output.data : output;
   const ignored = data?.ignored_fields;
@@ -723,19 +727,32 @@ function requireCompleteCreation(rowState, rowNumber, stateFile) {
 }
 
 function extractRecordIds(output) {
-  if (Array.isArray(output?.record_id_list)) return output.record_id_list;
-  if (Array.isArray(output?.data?.record_id_list)) return output.data.record_id_list;
-  const ids = [];
-  function visit(value) {
-    if (!value) return;
-    if (Array.isArray(value)) return value.forEach(visit);
-    if (typeof value === "object") {
-      if (typeof value.record_id === "string") ids.push(value.record_id);
-      Object.values(value).forEach(visit);
+  const candidates = [];
+  const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const fail = detail => { throw new Error(`Invalid creation result: ${detail}`); };
+  const rows = value => {
+    if (!Array.isArray(value)) fail("record collection is not an array");
+    return value.map(record => object(record) && Object.hasOwn(record, "record_id") ? record.record_id : undefined);
+  };
+  const collect = value => {
+    if (Array.isArray(value)) { candidates.push(rows(value)); return; }
+    if (!object(value)) return;
+    if (Object.hasOwn(value, "record_id_list")) {
+      if (!Array.isArray(value.record_id_list)) fail("record_id_list is not an array");
+      candidates.push(value.record_id_list);
     }
+    for (const key of ["records", "items"]) if (Object.hasOwn(value, key)) candidates.push(rows(value[key]));
+    if (Object.hasOwn(value, "record_id")) candidates.push([value.record_id]);
+  };
+  collect(output);
+  if (object(output)) collect(output.data);
+  if (!candidates.length) fail("no explicit created-record identifier");
+  for (const ids of candidates) {
+    if (ids.length !== 1 || typeof ids[0] !== "string" || !ids[0].trim() || ids[0] !== ids[0].trim()
+      || /[\u0000-\u001f\u007f]/.test(ids[0])) fail("expected exactly one nonempty record ID string");
+    if (ids[0] !== candidates[0][0]) fail("created-record identifier locations disagree");
   }
-  visit(output);
-  return [...new Set(ids)];
+  return candidates[0];
 }
 
 function defaultStateFile(args) {
@@ -837,7 +854,22 @@ function migrateRowsLocked(rows, args, stateFile) {
     }
 
     if (!rowState.recordId) {
-      const creation = createRecord(row, args);
+      let creation;
+      try { creation = createRecord(row, args); }
+      catch (error) {
+        if (error.creationOutcomeUnknown) {
+          state.unconfirmedCreation = { rowNumber: row.rowNumber, reason: error.message, observedAt: new Date().toISOString() };
+          // Old versions must also refuse this checkpoint rather than ignore
+          // the hold and create another record after an unknown result.
+          state.resume.version = 2;
+          try { saveState(stateFile, state); }
+          catch (failure) {
+            throw new Error(`Could not save unconfirmed creation hold: ${failure.message}. ${error.message}. Stop and review Base row ${row.rowNumber} before any retry: ${stateFile}`);
+          }
+          throw new Error(`Base record creation is unconfirmed for row ${row.rowNumber}: ${error.message}. Review the target and retained checkpoint before continuing: ${stateFile}`);
+        }
+        throw error;
+      }
       rowState.recordId = creation.recordId;
       if (creation.creationIssue !== undefined) rowState.creationIssue = creation.creationIssue;
       state.rows[rowKey] = rowState;
