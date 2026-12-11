@@ -113,6 +113,9 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  else if(data.creationShape==='data array')reply={data:[record]};
  else if(data.creationShape==='root array')reply=[record];
  else if(data.creationShape==='same locations')reply={record_id_list:[record.record_id],data:{record_id_list:[record.record_id]}};
+ if(data.creationOutput==='empty')process.exit(0);
+ if(data.creationOutput==='whitespace'){console.log('   ');process.exit(0);}
+ if(data.creationOutput==='stderr'){console.error(JSON.stringify(reply));process.exit(0);}
  console.log(JSON.stringify(reply));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
@@ -2056,4 +2059,12 @@ test('Creation receipt: reviewed target ID can resume the same record without cr
  // fields. Simply clearing the hold without reviewing is not a safe retry.
  state.rows['2']={recordId:created.record_id,uploadedTokens:{}};delete state.unconfirmedCreation;state.resume.version=1;fs.writeFileSync(path.join(f.root,'state.json'),JSON.stringify(state));
  const before=f.calls().length;succeeds(f.run());assert.equal(f.read('created-records.json').length,1);assert.equal(f.state().rows['2'].recordId,created.record_id);assert.equal(f.state().rows['2'].complete,true);assert(!f.calls().slice(before).some(c=>c.args[1]==='+record-batch-create'));
+});
+
+for(const output of ['empty','whitespace'])test(`Creation receipt: zero-exit ${output} output holds before any second creation`,t=>{
+ const f=fixture(t,'sheet-to-base');f.data.creationOutput=output;f.update();refuses(f.run());assert.equal(f.read('created-records.json').length,1);assert.equal(f.state().unconfirmedCreation.rowNumber,2);assert.equal(f.state().resume.version,2);assert(!f.calls().some(c=>['+media-download','+record-upload-attachment'].includes(c.args[1])));
+ const before=f.calls().length,bytes=fs.readFileSync(path.join(f.root,'state.json'),'utf8');refuses(f.run());assert.equal(f.read('created-records.json').length,1);assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),bytes);
+});
+test('Creation receipt: explicit successful ID on stderr remains usable without a second record',t=>{
+ const f=fixture(t,'sheet-to-base');f.data.creationOutput='stderr';f.update();succeeds(f.run());const [created]=f.read('created-records.json');assert.equal(f.state().rows['2'].recordId,created.record_id);assert.equal(f.state().rows['2'].complete,true);assert(!Object.hasOwn(f.state(),'unconfirmedCreation'));const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);assert.equal(f.read('created-records.json').length,1);
 });

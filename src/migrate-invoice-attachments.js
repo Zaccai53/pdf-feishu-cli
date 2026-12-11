@@ -703,7 +703,9 @@ function createRecord(row, args) {
     args["table-id"],
     "--json",
     JSON.stringify(body),
-  ]);
+  ], { allowEmpty: true });
+  // Even an empty zero-exit reply follows creation receipt validation: the
+  // command already ran, so absence of an ID must persist the same retry hold.
   let ids;
   try { ids = extractRecordIds(output); }
   catch (error) {
