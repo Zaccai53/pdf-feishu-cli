@@ -8,6 +8,8 @@ const readline = require("readline");
 const { spawnSync } = require("child_process");
 const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock } = require("./migration-state");
 
+let commandTimeoutSeconds = 300;
+
 function usage() {
   return `
 Usage:
@@ -45,6 +47,7 @@ Options:
   --base-view-id                     Reverse mode optional Base view ID or name.
   --identity                         lark-cli identity: user or bot. Default: user.
   --temp-dir                         Download cache directory. Default: OS temp dir.
+  --command-timeout-seconds          Per lark-cli call SIGTERM budget, integer 1..2147483. Default: 300.
   --dry-run                          Read source data and print the migration plan without writes.
   --yes                              In interactive mode, skip execution confirmation unless --dry-run is set.
 `;
@@ -57,7 +60,7 @@ function parseArgs(argv) {
     "range", "header-range", "attachment-col", "base-token", "table-id",
     "base-attachment-field", "field-map", "title-field", "title-template",
     "record-id-col", "state-file", "download-dir", "sheet-start-row",
-    "sheet-attachment-col", "base-view-id", "identity", "temp-dir",
+    "sheet-attachment-col", "base-view-id", "identity", "temp-dir", "command-timeout-seconds",
   ]);
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -85,6 +88,13 @@ function parseArgs(argv) {
   }
   if (args.identity !== undefined && !["user", "bot"].includes(args.identity)) {
     throw new Error(`Invalid --identity: ${args.identity}. Expected user or bot.`);
+  }
+  if (args["command-timeout-seconds"] !== undefined) {
+    const value = args["command-timeout-seconds"];
+    const seconds = Number(value);
+    if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2147483) {
+      throw new Error("--command-timeout-seconds must be an integer between 1 and 2147483");
+    }
   }
   return args;
 }
@@ -149,7 +159,13 @@ function runLark(args, options = {}) {
     cwd: options.cwd || process.cwd(),
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
+    timeout: commandTimeoutSeconds * 1000,
+    killSignal: "SIGTERM",
   });
+
+  if (result.error?.code === "ETIMEDOUT") {
+    throw new Error(`lark-cli ${args.slice(0, 2).join(" ")} timed out after ${commandTimeoutSeconds}s; inspect migration progress before retrying writes`);
+  }
 
   const stdout = result.stdout ? result.stdout.trim() : "";
   const stderr = result.stderr ? result.stderr.trim() : "";
@@ -1515,6 +1531,7 @@ async function main() {
     process.stdout.write(usage());
     return;
   }
+  commandTimeoutSeconds = Number(args["command-timeout-seconds"] || 300);
   args.identity ||= "user";
   args.direction ||= "sheet-to-base";
   if (args.direction === "reverse") args.direction = "base-to-sheet";

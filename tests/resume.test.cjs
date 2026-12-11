@@ -2287,3 +2287,89 @@ test('Upload intent: a later unknown append preserves earlier confirmed attachme
   const before = f.calls().length; refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
   assert.equal(f.read('appended-attachments.json').length, 2); assert.equal(f.read('created-records.json').length, 1);
 });
+
+function commandTransportPause(f, target, recordOnly = false) {
+  const child = path.join(f.root, 'paused-command.cjs');
+  const marker = path.join(f.root, 'command-stop.json');
+  fs.writeFileSync(child, `const fs=require('node:fs');process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({signal:'SIGTERM',pid:process.pid}));process.exit(78)});setInterval(()=>{},1000);`);
+  const preload = path.join(f.root, 'command-pause-preload.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),original=cp.spawnSync;
+cp.spawnSync=function(command,args,options){
+ if(command==='lark-cli'){
+  const file=${JSON.stringify(path.join(f.root,'command-options.json'))};
+  const list=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[];
+  list.push({command:args.slice(0,2),timeout:options.timeout,killSignal:options.killSignal});fs.writeFileSync(file,JSON.stringify(list));
+  const result=original.apply(this,arguments);
+  if(!${JSON.stringify(recordOnly)}&&args[1]===${JSON.stringify(target)}&&result.status===0)return original(process.execPath,[${JSON.stringify(child)}],options);
+  return result;
+ }
+ return original.apply(this,arguments);
+};`);
+  return { preload, marker };
+}
+
+test('Command timeout: every default CLI invocation has a five-minute SIGTERM budget', t => {
+  const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,'',true);
+  succeeds(f.run([], {preload:gate.preload}));
+  const options=f.read('command-options.json');assert(options.length>=4);
+  for(const call of options){assert.equal(call.timeout,300000);assert.equal(call.killSignal,'SIGTERM');}
+});
+
+for(const value of ['0','-1','1.5','NaN','Infinity','1e3','true','2147484','9007199254740993'])test(`Command timeout: invalid seconds ${value} refuse before any CLI call`,t=>{
+ const f=fixture(t,'sheet-to-base'),result=f.run(['--command-timeout-seconds',value]);
+ refuses(result);assert.match(result.stderr,/command-timeout-seconds.*integer/);
+ assert.deepEqual(f.calls(),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+test('Command timeout: valid boundary budgets do not change migration checkpoint identity',t=>{
+ const f=fixture(t,'sheet-to-base');succeeds(f.run(['--command-timeout-seconds','1']));const before=f.calls().length;
+ succeeds(f.run(['--command-timeout-seconds','2147483']));assert.deepEqual(mutations(f.calls().slice(before)),[]);
+ assert.equal(f.read('created-records.json').length,1);assert.equal(f.read('appended-attachments.json').length,1);
+});
+
+for(const [name,command,hold] of [['create','+record-batch-create','unconfirmedCreation'],['append','+record-upload-attachment','unconfirmedAttachmentUpload']])test(`Command timeout: ${name} after remote effect exits and retains its no-replay hold`,t=>{
+ const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,command),result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});
+ refuses(result);assert.match(result.stderr,/timed out after 1s/);assert.equal(f.read('command-stop.json').signal,'SIGTERM');
+ const held=f.state();assert.equal(held.resume.version,2);assert(held[hold]);
+ assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
+ const before=f.calls().length,bytes=fs.readFileSync(path.join(f.root,'state.json'),'utf8');
+ refuses(f.run(['--command-timeout-seconds','2']));assert.deepEqual(mutations(f.calls().slice(before)),[]);
+ assert.equal(fs.readFileSync(path.join(f.root,'state.json'),'utf8'),bytes);
+ assert.equal(f.read('created-records.json').length,1);
+ if(name==='append')assert.equal(f.read('appended-attachments.json').length,1);
+});
+
+test('Command timeout: a metadata timeout has no checkpoint and can be retried',t=>{
+ const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,'+field-list');
+ const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ assert.equal(f.read('command-stop.json').signal,'SIGTERM');assert(!fs.existsSync(path.join(f.root,'state.json')));
+ assert.deepEqual(mutations(f.calls()),[]);succeeds(f.run());assert.equal(f.read('created-records.json').length,1);
+});
+
+test('Command timeout: forward download failure cleans partial bytes and reuses the confirmed record',t=>{
+ const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,'+media-download');
+ const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ const state=f.state(),record=state.rows['2'].recordId;assert.equal(state.resume.version,1);assert(!state.unconfirmedAttachmentUpload);
+ assert.equal(f.calls().filter(c=>c.args[1]==='+record-upload-attachment').length,0);
+ assert.deepEqual(fs.readdirSync(path.join(f.root,'cache')),[]);assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
+ succeeds(f.run());assert.equal(f.state().rows['2'].recordId,record);assert.equal(f.read('created-records.json').length,1);
+});
+
+test('Command timeout: reverse download timeout leaves no receipt or target cell writes',t=>{
+ const f=fixture(t),gate=commandTransportPause(f,'+record-download-attachment');
+ const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ assert.equal(f.calls().filter(c=>c.args[1]==='+cells-set').length,0);assert.deepEqual(f.state().records||{},{});
+ for(const dir of fs.readdirSync(path.join(f.root,'downloads')))assert.deepEqual(fs.readdirSync(path.join(f.root,'downloads',dir)),[]);
+ succeeds(f.run());assert.equal(f.state().records['rec-A'].complete,true);assert.equal(f.state().records['rec-B'].complete,true);
+});
+
+test('Command timeout: reverse cell timeout does not checkpoint an unverified write and safely retries the same value',t=>{
+ const f=fixture(t),gate=commandTransportPause(f,'+cells-set');
+ const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ assert.equal(f.read('command-stop.json').signal,'SIGTERM');assert.equal(f.read('cells.json').A2,'Invoice A');
+ const record=f.state().records['rec-A'];assert(record.downloadedTokens['token-A']);assert.deepEqual(record.writtenCells,{});
+ assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
+ succeeds(f.run());assert.equal(f.read('cells.json').A2,'Invoice A');assert.equal(f.state().records['rec-A'].complete,true);
+ assert.equal(f.calls().filter(call=>call.args[1]==='+cells-set'&&call.args[call.args.indexOf('--range')+1]==='A2').length,2);
+ assert.equal(f.calls().filter(call=>call.args[1]==='+record-download-attachment'&&call.args[call.args.indexOf('--record-id')+1]==='rec-A').length,1);
+});
