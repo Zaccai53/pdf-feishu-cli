@@ -479,3 +479,31 @@ node src/migrate-invoice-attachments.js \
 `countsBasis: "full-plan-before-resume"` 表示数量针对完整所选计划，尚未扣除既有完成回执；正向的每个附件也需要先下载再上传。报告不读取检查点、不占用或解除迁移锁，也不创建缓存／下载目录或写目标。现有暂停和损坏检查点原样保留。因此该预览不会核验续传资格、附件下载权限或目标写权限，不能据此断言下次运行一定可成功或一定会执行报告中的全部动作。
 
 它仍按原逻辑读取远端源数据和必要字段元数据，生成时可能已有正常的 lark-cli 身份缓存活动。完整预检成功后才向标准输出发送报告；调用者必须检查进程退出码。Shell 的 `>` 会先打开／截断指定文件，即使工具随后失败也可能留下空文件；不要覆盖唯一可信预览或检查点。报告包含资源引用、字段内容及本地输出目录，分享前自行检查。保存的报告仅供审阅，工具不会直接执行它；正式迁移仍重新读取源数据并校验原检查点。
+
+## 按条件和顺序导出 Base 附件（0.1.38）
+
+反向迁移新增 `--base-filter-json` 与 `--base-sort-json`。可以直接按业务条件选择发票，并按指定顺序安排目标 Sheet 行，不必预先创建视图。两项只适用于 `base-to-sheet`（包括 `reverse` 别名）；正向误用、错误 JSON 形态或排序超过 10 项会在任何 CLI／向导调用前停止。
+
+在 **Mac mini** 的源码目录终端，可先预览：
+
+```bash
+node src/migrate-invoice-attachments.js \
+  --direction base-to-sheet \
+  --base-token "baseToken" --table-id "tableId" \
+  --base-attachment-field "附件" \
+  --spreadsheet-token "sheetToken" --sheet-id "sheetId" \
+  --sheet-attachment-col "B" --field-map '{"发票标题":"A"}' \
+  --base-filter-json '{"logic":"and","conditions":[["状态","intersects",["待报销"]]]}' \
+  --base-sort-json '[{"field":"开票日期","desc":true}]' \
+  --dry-run-json
+```
+
+过滤使用 Base 原生 tuple 条件：`logic` 为 `and`／`or`，`conditions` 为 `[字段, 操作符, 值]` 数组；`empty`／`non_empty` 用 `[字段, 操作符]` 两项。不传条件或空条件表示不限制记录。排序使用按优先级排列的 `{field, desc?}` 数组，`desc` 是布尔值；也接受 `{"sort_config":[...]}` 封装。最多 10 项；空排序数组不发送有效排序覆盖，仍沿用服务端／视图顺序。
+
+只接受命令行内联 JSON，不展开 `@file`。条件／排序在入口解析并固定成紧凑 JSON，每一页重复传同一份选择，直到 `has_more=false`；没有在本地重新计算业务筛选或排序。局部验证检查结构、操作符及数值是否有限，整数须在 JavaScript 安全范围内，不静默舍入条件；字段是否存在、类型与条件值是否相容、真实权限仍由 CLI／Base 检查。支持的比较为 `==`、`!=`、`>`、`>=`、`<`、`<=`、`intersects`、`disjoint`、`empty`、`non_empty`。日期继续使用 Base 的 `ExactDate(...)` 等原生表达式，不猜测时区。
+
+**与 `--base-view-id` 组合时，显式 filter 覆盖视图 filter，非空 sort 覆盖视图 sort；不是把两套条件相交。** 两项分别覆盖对应部分，不修改或创建远端视图。此行为依据 [lark-cli 1.0.97 查询实现](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/record_query.go)。机器预览在 `scope.baseQuery` 列出实际条件／排序，并同时保留视图引用；人工预览在标准错误列出覆盖设置。返回的记录顺序决定目标行，附件下载只针对返回的记录。
+
+未提供新选项的任务保持旧 scope、默认检查点和下载身份，既有完成任务仍可续传。显式条件／排序会纳入选择范围身份；即使碰巧返回相同记录，改变查询也会保留旧检查点并停止，不把旧进度套到另一范围。JSON 空白／对象键顺序不同及排序封装写法不同，不会因格式差异造成范围失配。默认检查点文件名不增加查询字段；要执行另一范围，应先预览并核对既有结果，再选择经核对的新任务／检查点，不要删除进度绕过提示。
+
+这里没有新增服务端快照或全账户幂等保证。分页期间数据、视图或并列排序的服务端顺序仍可能改变；既有重复 ID、字段绑定及源版本检查继续生效。应选择有明确业务顺序的排序条件，不能把成功预览当成下载、写入或续传资格已验证。

@@ -49,6 +49,8 @@ Options:
   --sheet-start-row                  Reverse mode first target row. Default: 2.
   --sheet-attachment-col             Reverse mode target Sheet column for attachment file names.
   --base-view-id                     Reverse mode optional Base view ID or name.
+  --base-filter-json                 Reverse mode inline Base tuple filter; overrides the view filter.
+  --base-sort-json                   Reverse mode inline sort array or {"sort_config":[...]}; overrides the view sort when nonempty.
   --identity                         lark-cli identity: user or bot. Default: user.
   --temp-dir                         Download cache directory. Default: OS temp dir.
   --command-timeout-seconds          Per lark-cli call SIGTERM budget, integer 1..2147483. Default: 300.
@@ -66,7 +68,7 @@ function parseArgs(argv) {
     "range", "header-range", "attachment-col", "base-token", "table-id",
     "base-attachment-field", "field-map", "title-field", "title-template",
     "record-id-col", "state-file", "download-dir", "sheet-start-row",
-    "sheet-attachment-col", "base-view-id", "identity", "temp-dir", "command-timeout-seconds", "inspect-state",
+    "sheet-attachment-col", "base-view-id", "base-filter-json", "base-sort-json", "identity", "temp-dir", "command-timeout-seconds", "inspect-state",
   ]);
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -107,6 +109,48 @@ function parseArgs(argv) {
     }
   }
   return args;
+}
+
+function normalizeBaseQuery(args) {
+  const hasFilter = Object.hasOwn(args, "base-filter-json"), hasSort = Object.hasOwn(args, "base-sort-json");
+  if (!hasFilter && !hasSort) return;
+  if (args.direction !== "base-to-sheet") throw new Error("--base-filter-json and --base-sort-json are only supported for base-to-sheet migrations.");
+  const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const text = value => typeof value === "string" && value.trim().length > 0;
+  const parse = name => {
+    let value;
+    try {
+      value = JSON.parse(args[name]);
+      // Do not silently alter a numeric predicate while compacting JSON.
+      JSON.stringify(value, (_key, item) => {
+        if (typeof item === "number" && (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item)))) throw new Error();
+        return item;
+      });
+    } catch { throw new Error(`--${name} must contain inline JSON with finite, safely represented numbers.`); }
+    return value;
+  };
+  const query = {};
+  if (hasFilter) {
+    const filter = parse("base-filter-json"), operators = new Set(["==", "!=", ">", ">=", "<", "<=", "intersects", "disjoint", "empty", "non_empty"]);
+    const validCondition = condition => Array.isArray(condition) && text(condition[0]) && operators.has(condition[1])
+      && condition.length === (["empty", "non_empty"].includes(condition[1]) ? 2 : 3);
+    if (!object(filter) || Object.keys(filter).some(key => !["logic", "conditions"].includes(key))
+      || (Object.hasOwn(filter, "logic") && !["and", "or"].includes(filter.logic))
+      || (Object.hasOwn(filter, "conditions") && (!Array.isArray(filter.conditions) || !filter.conditions.every(validCondition)))) {
+      throw new Error("--base-filter-json must be a Base filter object with and/or logic and tuple conditions.");
+    }
+    query.filter = filter; args["base-filter-json"] = JSON.stringify(filter);
+  }
+  if (hasSort) {
+    const raw = parse("base-sort-json"), sort = object(raw) ? raw.sort_config : raw;
+    if (!Array.isArray(sort) || sort.length > 10 || sort.some(item => !object(item) || !text(item.field)
+      || Object.keys(item).some(key => !["field", "desc"].includes(key))
+      || (Object.hasOwn(item, "desc") && typeof item.desc !== "boolean"))) {
+      throw new Error("--base-sort-json must contain at most 10 field/boolean-desc sort objects, as an array or sort_config array.");
+    }
+    query.sort = sort; args["base-sort-json"] = JSON.stringify(sort);
+  }
+  args.baseQuery = query;
 }
 
 function createPrompter() {
@@ -843,6 +887,7 @@ function migrationScope(args) {
     fieldMap: args["field-map"] ? JSON.parse(args["field-map"]) : {},
     ...(args.direction === "base-to-sheet" ? {} : { baseFieldBindings: args.baseFieldBindings }),
     downloadRoot: args.direction === "base-to-sheet" ? path.resolve(args["download-dir"] || "base-attachments-export") : null,
+    ...(args.baseQuery ? { baseQuery: args.baseQuery } : {}),
   };
 }
 
@@ -1146,6 +1191,9 @@ function listBaseRows(args, fields) {
       String(offset),
     ];
     if (args["base-view-id"]) command.push("--view-id", args["base-view-id"]);
+    for (const name of ["base-filter-json", "base-sort-json"]) {
+      if (Object.hasOwn(args, name)) command.push(`--${name.slice(5)}`, args[name]);
+    }
     fields.forEach((field) => command.push("--field-id", field));
 
     const output = runLark(command);
@@ -1615,6 +1663,7 @@ async function main() {
   args.identity ||= "user";
   args.direction ||= "sheet-to-base";
   if (args.direction === "reverse") args.direction = "base-to-sheet";
+  normalizeBaseQuery(args);
   normalizeResourceReferences(args);
   if (args["dry-run-json"]) {
     const names = args.direction === "base-to-sheet"
@@ -1648,6 +1697,7 @@ async function main() {
       console.error(progress);
       return;
     }
+    if (args.baseQuery) console.error(`Base query overrides: ${JSON.stringify(args.baseQuery)}`);
     console.log(progress);
     if (args["dry-run"]) {
       console.log(JSON.stringify(rows.map((row) => ({

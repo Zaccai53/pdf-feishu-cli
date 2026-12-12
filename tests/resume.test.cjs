@@ -37,10 +37,14 @@ if(reply){
 }
 
 if(args[0]==='base'&&args[1]==='+record-list'){
+ if(data.requiredQuery){
+  for(const key of ['filter-json','sort-json'])if(Object.hasOwn(data.requiredQuery,key)&&option('--'+key)!==JSON.stringify(data.requiredQuery[key])){console.error('synthetic source requires the unchanged query on every page');process.exit(92);}
+ }
  const offset=Number(option('--offset')||0);
  if(data.emptyHasMore && offset){console.error('unexpected second request after an empty page');process.exit(2);}
- const records=data.emptyHasMore?[]:data.pageSize?data.records.slice(offset,offset+data.pageSize):data.records;
- const more=data.emptyHasMore||Boolean(data.pageSize&&offset+records.length<data.records.length);
+ const source=data.queryRecords||data.records;
+ const records=data.emptyHasMore?[]:data.pageSize?source.slice(offset,offset+data.pageSize):source;
+ const more=data.emptyHasMore||Boolean(data.pageSize&&offset+records.length<source.length);
  if(data.listOutputs||Object.hasOwn(data,'listOutput')){console.log(JSON.stringify(data.listOutputs?data.listOutputs[offset]:data.listOutput));process.exit(0);}
  let body={records,has_more:more};
  if(data.listFormat==='matrix'){
@@ -2684,4 +2688,61 @@ test('JSON preview: default title-only creation remains available without ordina
 
 test('JSON preview: reverse alias and matching URL references use the normalized resource scope',t=>{
  const f=fixture(t),r=machinePreview(f,['--direction','reverse','--sheet-url','https://example.feishu.cn/sheets/sheet-fixture','--base-url','https://example.feishu.cn/base/base-fixture']);assert.equal(r.direction,'base-to-sheet');assert.equal(r.scope.spreadsheet,'sheet-fixture');assert.equal(r.scope.parameters['base-token'],'base-fixture');
+});
+
+const queryFilter={logic:'and',conditions:[['状态','intersects',['待报销']]]};
+const querySort=[{field:'开票日期',desc:true}];
+function configuredQueryFixture(t){
+ const f=fixture(t);f.data.queryRecords=[f.data.records[1],f.data.records[0]];f.data.pageSize=1;f.data.requiredQuery={'filter-json':queryFilter,'sort-json':querySort};f.update();return f;
+}
+const queryArgs=['--base-filter-json',JSON.stringify(queryFilter),'--base-sort-json',JSON.stringify(querySort)];
+
+test('Base query: every short page receives the frozen filter, ordered sort and view context',t=>{
+ const f=configuredQueryFixture(t),r=machinePreview(f,[...queryArgs,'--base-view-id','vew-synthetic']);assert.deepEqual(r.scope.baseQuery,{filter:queryFilter,sort:querySort});assert.equal(r.scope.parameters['base-view-id'],'vew-synthetic');assert.deepEqual(r.plan.map(p=>p.record_id),['rec-B','rec-A']);
+ const reads=f.calls().filter(c=>c.args[1]==='+record-list');assert.equal(reads.length,2);for(const c of reads){assert.equal(callOption(c,'--filter-json'),JSON.stringify(queryFilter));assert.equal(callOption(c,'--sort-json'),JSON.stringify(querySort));assert.equal(callOption(c,'--view-id'),'vew-synthetic');}assert.deepEqual(reads.map(c=>callOption(c,'--offset')),['0','1']);
+});
+
+test('Base query: formal reverse migration writes only selected records in returned order',t=>{
+ const f=fixture(t);f.data.records.push({record_id:'rec-C',fields:{Title:'Invoice C',Files:[{file_token:'token-C',name:'C.pdf'}]}});f.data.queryRecords=[f.data.records[2],f.data.records[0]];f.data.pageSize=1;f.data.requiredQuery={'filter-json':queryFilter,'sort-json':querySort};f.update();succeeds(f.run(queryArgs));
+ assert.deepEqual(f.read('cells.json'),{A2:'Invoice C',B2:'C.pdf',A3:'Invoice A',B3:'A.pdf'});assert.deepEqual(Object.keys(f.state().records).sort(),['rec-A','rec-C']);assert.deepEqual(f.calls().filter(c=>c.args[1]==='+record-download-attachment').map(c=>callOption(c,'--record-id')),['rec-C','rec-A']);
+ const before=f.calls().length;succeeds(f.run(queryArgs));assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+for(const [label,filter,sort]of[
+ ['filter only',{},undefined],['sort only',undefined,[{field:'Title'}]],['wrapped sort',undefined,{sort_config:querySort}],['empty sort',undefined,[]],['empty conditions',{conditions:[]},undefined],['or and null',{logic:'or',conditions:[['Amount','==',null],['备注','non_empty']]},undefined],
+])test(`Base query: ${label} inline shape is supported`,t=>{
+ const f=fixture(t),extra=[];if(filter!==undefined)extra.push('--base-filter-json',JSON.stringify(filter));if(sort!==undefined)extra.push('--base-sort-json',JSON.stringify(sort));const r=machinePreview(f,extra);if(filter!==undefined)assert.deepEqual(r.scope.baseQuery.filter,filter);if(sort!==undefined)assert.deepEqual(r.scope.baseQuery.sort,Array.isArray(sort)?sort:sort.sort_config);
+ const c=f.calls().find(c=>c.args[1]==='+record-list');assert.equal(c.args.includes('--filter-json'),filter!==undefined);assert.equal(c.args.includes('--sort-json'),sort!==undefined);
+});
+
+for(const [option,raw]of[
+ ['--base-filter-json','not-json-PRIVATE_FILTER'],['--base-filter-json','null'],['--base-filter-json','[]'],['--base-filter-json','{"logic":"all"}'],['--base-filter-json','{"conditions":{}}'],['--base-filter-json','{"conditions":[{"field_name":"PRIVATE_FILTER"}]}'],['--base-filter-json','{"conditions":[["Amount",">="]]}'],['--base-filter-json','{"conditions":[["Amount","unknown",0]]}'],['--base-filter-json','{"conditions":[["Title","empty","extra"]]}'],['--base-filter-json','{"conditions":[[" ","==",0]]}'],['--base-filter-json','{"PRIVATE_FILTER":true}'],['--base-filter-json','{"conditions":[["Amount",">",1e400]]}'],['--base-filter-json','{"conditions":[["Amount",">",9007199254740993]]}'],['--base-filter-json','@PRIVATE_FILTER.json'],
+ ['--base-sort-json','null'],['--base-sort-json','{}'],['--base-sort-json','{"sort_config":{}}'],['--base-sort-json','["PRIVATE_FILTER"]'],['--base-sort-json','[{"field":"Title","desc":"false"}]'],['--base-sort-json','[{"field":""}]'],['--base-sort-json','[{"field":"Title","unexpected":true}]'],['--base-sort-json',JSON.stringify(Array.from({length:11},()=>({field:'Title'})))],
+])test(`Base query: invalid ${option} ${raw.slice(0,32)} stops before any CLI or prompt`,t=>{
+ const f=fixture(t),r=f.run([option,raw]);refuses(r);assert.equal(r.stdout,'');assert.match(r.stderr,/--base-(filter|sort)-json/);assert(!r.stderr.includes('PRIVATE_FILTER'));assert.deepEqual(f.calls(),[]);for(const name of ['state.json','downloads'])assert(!fs.existsSync(path.join(f.root,name)));
+});
+
+for(const option of ['--base-filter-json','--base-sort-json'])test(`Base query: forward misuse of ${option} is rejected before metadata or wizard reads`,t=>{
+ const f=fixture(t,'sheet-to-base'),r=f.run([option,option.includes('filter')?'{}':'[]']);refuses(r);assert.match(r.stderr,/only supported for base-to-sheet/);assert.equal(r.stdout,'');assert.deepEqual(f.calls(),[]);
+});
+
+test('Base query: changing a query without changing returned rows still cannot reuse the old scope',t=>{
+ const f=fixture(t);succeeds(f.run(['--base-filter-json','{"conditions":[]}']));const state=fs.readFileSync(path.join(f.root,'state.json')),cells=fs.readFileSync(path.join(f.root,'cells.json')),before=f.calls().length;
+ const r=f.run(['--base-filter-json','{"logic":"and","conditions":[]}']);refuses(r);assert.match(r.stderr,/Migration parameters changed/);assert.deepEqual(fs.readFileSync(path.join(f.root,'state.json')),state);assert.deepEqual(fs.readFileSync(path.join(f.root,'cells.json')),cells);assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+test('Base query: normalized whitespace and object key order preserve an unchanged selection scope',t=>{
+ const f=fixture(t),first=['--base-filter-json','{ "logic": "and", "conditions": [] }','--base-sort-json','{"sort_config":[{"field":"Title","desc":true}]}'];succeeds(f.run(first));const before=f.calls().length;succeeds(f.run(['--base-filter-json','{"conditions":[],"logic":"and"}','--base-sort-json','[{"desc":true,"field":"Title"}]']));assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+
+test('Base query: absent options retain the previous scope structure and completed checkpoint',t=>{
+ const f=fixture(t);const r=machinePreview(f);assert(!Object.hasOwn(r.scope,'baseQuery'));succeeds(f.run());const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);assert(!Object.hasOwn(r.scope.parameters,'base-filter-json'));assert(!Object.hasOwn(r.scope.parameters,'base-sort-json'));
+});
+
+test('Base query: human preview shows explicit overrides on stderr and keeps the old stdout plan shape',t=>{
+ const f=fixture(t),r=f.run([...queryArgs,'--dry-run']);succeeds(r);assert.match(r.stdout,/^Read /);assert(Array.isArray(JSON.parse(r.stdout.slice(r.stdout.indexOf('[')))));assert.match(r.stderr,/Base query overrides:/);assert.deepEqual(mutations(f.calls()),[]);
+});
+
+test('Base query: a later page failure still prevents all selected downloads and target writes',t=>{
+ const f=configuredQueryFixture(t);f.data.listOutputs=[{records:[f.data.records[1]],has_more:true,rev:1},{records:[f.data.records[0]],has_more:false,rev:2}];f.update();const r=f.run(queryArgs);refuses(r);assert.match(r.stderr,/revision changed/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
 });
