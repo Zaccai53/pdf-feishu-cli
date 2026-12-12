@@ -2435,6 +2435,8 @@ function legacyWrappedCli(f){
  assert(source.includes('if (value.text)')&&source.includes('if (value.name)')&&source.includes('if (value.value)'));
  const file=path.join(f.root,'legacy-cli.js');fs.writeFileSync(file,source);
  fs.copyFileSync(path.join(path.dirname(cli),'migration-state.js'),path.join(f.root,'migration-state.js'));
+ const inspection=path.join(path.dirname(cli),'checkpoint-inspection.js');
+ if(fs.existsSync(inspection))fs.copyFileSync(inspection,path.join(f.root,'checkpoint-inspection.js'));
  return file;
 }
 for(const [format,value]of [['records',{value:0}],['matrix',{text:false}]])test(`Wrapped values: ${format} a changed legacy plan refuses resume without overwriting cells or receipts`,t=>{

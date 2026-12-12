@@ -9,6 +9,8 @@ const { spawnSync } = require("child_process");
 const { TextDecoder } = require("util");
 const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock } = require("./migration-state");
 
+const { inspectCheckpoint } = require("./checkpoint-inspection");
+
 let commandTimeoutSeconds = 300;
 
 function usage() {
@@ -41,6 +43,7 @@ Options:
   --title-field                      Optional Base text field used when creating records.
   --title-template                   Template for title field. Default: 发票 {{row}}.
   --record-id-col                    Upload to existing Base records using record_id from this source column.
+  --inspect-state                    Read a checkpoint and print local progress JSON; no lark-cli, locks or writes.
   --state-file                       Resume checkpoint file. Default: auto-generated under ./.migration-state/.
   --download-dir                     Reverse mode local attachment output directory.
   --sheet-start-row                  Reverse mode first target row. Default: 2.
@@ -55,19 +58,20 @@ Options:
 }
 
 function parseArgs(argv) {
+  const inspecting = argv.some(value => value === "--inspect-state" || value.startsWith("--inspect-state="));
   const booleanOptions = new Set(["dry-run", "help", "yes"]);
   const valueOptions = new Set([
     "direction", "sheet-url", "spreadsheet-token", "base-url", "sheet-id",
     "range", "header-range", "attachment-col", "base-token", "table-id",
     "base-attachment-field", "field-map", "title-field", "title-template",
     "record-id-col", "state-file", "download-dir", "sheet-start-row",
-    "sheet-attachment-col", "base-view-id", "identity", "temp-dir", "command-timeout-seconds",
+    "sheet-attachment-col", "base-view-id", "identity", "temp-dir", "command-timeout-seconds", "inspect-state",
   ]);
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
     const item = argv[i];
     if (!item.startsWith("--")) {
-      throw new Error(`Unexpected argument: ${item}`);
+      throw new Error(inspecting ? "Invalid standalone inspection arguments. Use --help for supported options." : `Unexpected argument: ${item}`);
     }
     const key = item.slice(2);
     if (booleanOptions.has(key)) {
@@ -75,14 +79,18 @@ function parseArgs(argv) {
       continue;
     }
     if (!valueOptions.has(key)) {
-      throw new Error(`Unknown option: --${key}. Use --help for supported options.`);
+      throw new Error(inspecting ? "Invalid standalone inspection arguments. Use --help for supported options." : `Unknown option: --${key}. Use --help for supported options.`);
     }
     const value = argv[i + 1];
     if (!value || value.startsWith("--")) {
       throw new Error(`Missing value for --${key}`);
     }
+    if (key === "inspect-state" && Object.hasOwn(args, key)) throw new Error("--inspect-state must be provided exactly once.");
     args[key] = value;
     i += 1;
+  }
+  if (args["inspect-state"] !== undefined && Object.keys(args).some(key => !["inspect-state", "help"].includes(key))) {
+    throw new Error("--inspect-state is a standalone read-only mode; do not combine it with migration options.");
   }
   if (args.direction !== undefined && !["sheet-to-base", "base-to-sheet", "reverse"].includes(args.direction)) {
     throw new Error(`Invalid --direction: ${args.direction}. Expected sheet-to-base, base-to-sheet or reverse.`);
@@ -1555,6 +1563,10 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(usage());
+    return;
+  }
+  if (args["inspect-state"] !== undefined) {
+    process.stdout.write(`${JSON.stringify(inspectCheckpoint(args["inspect-state"]), null, 2)}\n`);
     return;
   }
   commandTimeoutSeconds = Number(args["command-timeout-seconds"] || 300);
