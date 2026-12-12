@@ -470,6 +470,22 @@ node src/migrate-invoice-attachments.js --inspect-state /path/to/checkpoint.json
 
 文件系统决定其它进程能否在读句柄仍打开时同时替换文件，Windows可能暂时拒绝替换；这与[Windows已打开文件的重命名规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)一致。只读不承诺并发写入绝无影响，可在迁移暂停或结束后核对；读取完成后立即关闭句柄，不获取迁移锁或重试写入。测试分别验证替换成功时仍读到旧快照，以及替换被拒绝时原件不变、读句柄关闭后写入方可继续替换。
 
+## 离线核对已记录的下载字节（0.1.48）
+
+在 **Mac mini** 的源码终端，显式选择检查点和授权下载目录：
+
+```bash
+node src/migrate-invoice-attachments.js --verify-downloads /path/to/state.json --download-dir /path/to/export
+```
+
+这是独立的只读 JSON 入口，不需要配置、账号、lark-cli、迁移锁或远端访问；只允许再合并 `--help`。缺少显式目录、参数错误、检查点读取／严格 UTF-8 JSON 解析错误退出 1；输出结果含缺失、变化、不可读或不支持项时退出 2；所有已列下载回执通过则退出 0。没有回执时退出 0 但 `allRecordedDownloadsVerified=null`、`status=no-download-receipts`，不表示迁移完成。
+
+核对 `records[*].downloadedTokens[*]` 内已记录的绝对 `path`、非负安全整数 `size` 和小写 SHA-256；即使记录仍未完成单元格写入，也可核对已完成的下载回执。空文件可以核对其字节，但这不检查 PDF 或媒体格式。不存在／不合法的元数据、目录外或非规范路径、重复路径与文件身份、子目录／末端符号链接及非普通文件均不作为成功项；不扫描目录、不跟随目录外路径、不自动重定位、下载、修复或保存状态。旧下载目录若已搬移，原绝对路径不能据此自动改写；应明确核对原目录或自行保留旧证据。
+
+目录由调用者额外授权；检查点只有范围哈希，无法恢复或验证原下载根目录、完整源计划或来源真实性。报告始终标记 `scopeVerified=false`、`sourcePlanVerified=false`、`remoteVerified=false`、`resumeEligibilityChecked=false`、`migrationComplete=null`，不解除未知写入暂停，也不证明远端结果、所有计划文件都已下载或任务可续传。未知版本／顶层字段与正向进度明确列为不支持；仅已列回执的本地字节核对不改变既有 `--inspect-state` 或正式续传合同。
+
+先整批检查路径／元数据与重复目标，再读取授权范围内的普通文件；读取时重核文件身份，平台支持时使用 `O_NOFOLLOW`／非阻塞只读打开并核对前后快照。显式根目录先解析到实际目录，内部符号链接拒绝。这不是针对敌对父目录替换的文件系统事务或通用沙箱；应在迁移暂停／完成后、目录没有同时改名或写入时运行。没有应用主动写入，但文件系统可能更新访问时间（atime），不承诺该时间不变。既有锁及检查点原件不修改。
+
 ## 正式续传的检查点字节校验（0.1.36）
 
 正式迁移读取已有检查点时，也会在恢复动作之前严格校验 UTF-8 与 JSON：拒绝非法字节、任意层级的重复对象键（含转义后同名的键）及超过 256 层的嵌套。重复 `rows`／`records` 原先可能由 JSON 的后值覆盖前值，使已确认进度被当成空进度重做；现在停止并保留检查点原字节，不下载、创建记录、追加附件或写入单元格。失败后正常释放本次持有的迁移锁，不删除其它进程的锁。

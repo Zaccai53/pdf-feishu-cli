@@ -12,6 +12,7 @@ const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock }
 const { inspectCheckpoint } = require("./checkpoint-inspection");
 const { parseCheckpointJson } = require("./checkpoint-json");
 const { writeDownloadIndex } = require("./download-index");
+const { verifyDownloads } = require("./download-verification");
 
 let commandTimeoutSeconds = 300;
 
@@ -46,6 +47,7 @@ Options:
   --title-template                   Template for title field. Default: 发票 {{row}}.
   --record-id-col                    Upload to existing Base records using record_id from this source column.
   --inspect-state                    Read a checkpoint and print local progress JSON; no lark-cli, migration locks or writes.
+  --verify-downloads                 Read-only local receipt size/SHA audit; requires explicit --download-dir, no account or migration.
   --state-file                       Resume checkpoint file. Default: auto-generated under ./.migration-state/.
   --download-dir                     Reverse mode local attachment output directory.
   --write-download-index             After reverse migration, write an offline HTML index of verified local attachments.
@@ -64,14 +66,14 @@ Options:
 }
 
 function parseArgs(argv) {
-  const inspecting = argv.some(value => value === "--inspect-state" || value.startsWith("--inspect-state="));
+  const inspecting = argv.some(value => ["--inspect-state", "--verify-downloads"].some(option => value === option || value.startsWith(`${option}=`)));
   const booleanOptions = new Set(["dry-run", "dry-run-json", "write-download-index", "help", "yes"]);
   const valueOptions = new Set([
     "direction", "sheet-url", "spreadsheet-token", "base-url", "sheet-id",
     "range", "header-range", "attachment-col", "base-token", "table-id",
     "base-attachment-field", "field-map", "title-field", "title-template",
     "record-id-col", "state-file", "download-dir", "sheet-start-row",
-    "sheet-attachment-col", "base-view-id", "base-filter-json", "base-sort-json", "identity", "temp-dir", "command-timeout-seconds", "inspect-state",
+    "sheet-attachment-col", "base-view-id", "base-filter-json", "base-sort-json", "identity", "temp-dir", "command-timeout-seconds", "inspect-state", "verify-downloads",
   ]);
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -91,12 +93,16 @@ function parseArgs(argv) {
     if (!value || value.startsWith("--")) {
       throw new Error(`Missing value for --${key}`);
     }
-    if (key === "inspect-state" && Object.hasOwn(args, key)) throw new Error("--inspect-state must be provided exactly once.");
+    if (["inspect-state", "verify-downloads", "download-dir"].includes(key) && Object.hasOwn(args, key) && (key !== "download-dir" || inspecting)) throw new Error(`--${key} must be provided exactly once.`);
     args[key] = value;
     i += 1;
   }
   if (args["inspect-state"] !== undefined && Object.keys(args).some(key => !["inspect-state", "help"].includes(key))) {
     throw new Error("--inspect-state is a standalone read-only mode; do not combine it with migration options.");
+  }
+  if (args["verify-downloads"] !== undefined) {
+    if (Object.keys(args).some(key => !["verify-downloads", "download-dir", "help"].includes(key))) throw new Error("--verify-downloads is a standalone read-only mode; only --download-dir and --help may be combined.");
+    if (!args["download-dir"] && !args.help) throw new Error("--verify-downloads requires an explicit --download-dir authorization.");
   }
   if (args.direction !== undefined && !["sheet-to-base", "base-to-sheet", "reverse"].includes(args.direction)) {
     throw new Error(`Invalid --direction: ${args.direction}. Expected sheet-to-base, base-to-sheet or reverse.`);
@@ -1778,6 +1784,12 @@ async function main() {
   }
   if (args["inspect-state"] !== undefined) {
     process.stdout.write(`${JSON.stringify(inspectCheckpoint(args["inspect-state"]), null, 2)}\n`);
+    return;
+  }
+  if (args["verify-downloads"] !== undefined) {
+    const report = verifyDownloads(args["verify-downloads"], args["download-dir"]);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exitCode = report.exitCode;
     return;
   }
   if (args["dry-run-json"]) args["dry-run"] = true;
