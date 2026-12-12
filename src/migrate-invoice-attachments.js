@@ -1332,12 +1332,13 @@ function buildReverseRows(baseRows, args, fieldMap) {
   const firstRow = Number(args["sheet-start-row"] || 2);
   if (baseRows.length && !Number.isSafeInteger(firstRow + baseRows.length - 1)) throw new Error("Sheet starting row exceeds safe row arithmetic");
   return baseRows.map((record, index) => {
-    const attachments = extractAttachments(record.cells[args["base-attachment-field"]], {
+    const sourceCell = field => Object.hasOwn(record.cells, field) ? record.cells[field] : null;
+    const attachments = extractAttachments(sourceCell(args["base-attachment-field"]), {
       label: `Record ${record.recordId} field ${args["base-attachment-field"]}`,
     });
     const sheetCells = {};
     for (const [baseField, sheetCol] of Object.entries(fieldMap)) {
-      sheetCells[sheetCol] = valueToSheetText(record.cells[baseField], `Base record ${record.recordId}, field ${baseField}`);
+      sheetCells[sheetCol] = valueToSheetText(sourceCell(baseField), `Base record ${record.recordId}, field ${baseField}`);
     }
     sheetCells[args["sheet-attachment-col"]] = attachments.map((item) => item.name).join("\n");
     return {

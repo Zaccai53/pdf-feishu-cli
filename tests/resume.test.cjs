@@ -2986,3 +2986,24 @@ for(const direction of ['sheet-to-base','base-to-sheet']) {
     const r=await realReadlineWizard(t,f,[]);noReadlineEffects(f,r);assert.deepEqual(f.calls(),[]);assert.equal(r.prompts,1);
   });
 }
+
+for(const field of ['constructor','toString','__proto__']) {
+  test(`Source field ownership: missing legacy mapped field ${field} remains empty`,t=>{
+    const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.update();succeeds(f.run(['--field-map',JSON.stringify({[field]:'A'})]));assert.equal(f.read('cells.json').A2,'');
+  });
+  for(const value of [0,false,'业务编号 00012345678901234567890'])test(`Source field ownership: own ${field} value ${typeof value} remains business data`,t=>{
+    const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.data.records[0].fields=Object.fromEntries([...Object.entries(f.data.records[0].fields),[field,value]]);f.update();succeeds(f.run(['--field-map',JSON.stringify({[field]:'A'})]));assert.equal(f.read('cells.json').A2,value);
+  });
+  test(`Source field ownership: missing legacy attachment field ${field} is empty`,t=>{
+    const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.update();succeeds(f.run(['--base-attachment-field',field]));assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',B2:''});assert(!f.calls().some(c=>c.args[1]==='+record-download-attachment'));
+  });
+  test(`Source field ownership: own attachment field ${field} still downloads its file`,t=>{
+    const f=fixture(t);f.data.records=f.data.records.slice(0,1);const cells=f.data.records[0].fields;f.data.records[0].fields=Object.fromEntries([...Object.entries(cells),[field,cells.Files]]);f.update();succeeds(f.run(['--base-attachment-field',field]));assert.equal(f.read('cells.json').B2,'A.pdf');assert.equal(f.calls().filter(c=>c.args[1]==='+record-download-attachment').length,1);
+  });
+}
+for(const shape of ['cell_values','inline'])test(`Source field ownership: sparse ${shape} records never read inherited values`,t=>{
+ const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.data.listOutput={records:f.data.records.map(record=>shape==='cell_values'?{record_id:record.record_id,cell_values:record.fields}:{record_id:record.record_id,...record.fields}),has_more:false};f.update();succeeds(f.run(['--field-map','{"constructor":"A"}']));assert.equal(f.read('cells.json').A2,'');
+});
+test('Source field ownership: current matrix null projection retains its normal behavior',t=>{
+ const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.data.records[0].fields.Title=null;f.data.listOutput=sourceMatrix(f.data.records);f.data.listOutput.fields[0]='constructor';f.update();succeeds(f.run(['--field-map','{"constructor":"A"}']));assert.equal(f.read('cells.json').A2,'');assert.equal(f.read('cells.json').B2,'A.pdf');
+});
