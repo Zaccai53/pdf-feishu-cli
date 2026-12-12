@@ -56,7 +56,7 @@ if(args[0]==='base'&&args[1]==='+record-list'){
 }
 else if(args[0]==='sheets'&&args[1]==='+workbook-info')console.log(JSON.stringify({ok:true,data:{sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}}));
 else if(args[0]==='base'&&args[1]==='+table-list'){
- const tables=data.tables||[{id:'table-fixture',name:'Invoices'}],offset=Number(option('--offset')||0),size=data.tablePageSize||Number(option('--limit')||100);
+ const tables=data.tables||[{id:'table-fixture',name:'Invoices'}],offset=args.includes('--offset')?Number(option('--offset')):0,size=data.tablePageSize||Number(option('--limit')||100);
  console.log(JSON.stringify({ok:true,data:{tables:tables.slice(offset,offset+size),total:tables.length}}));
 }
 else if(args[0]==='base'&&args[1]==='+field-list'){
