@@ -1560,9 +1560,18 @@ async function interactiveSetup(args) {
       value: item.col,
     })), { parseAnswer: answer => headerColumnAnswer(answer, headerInfo) });
     const selectedColumn = colToNumber(args["attachment-col"]);
-    const startCol = numberToCol(Math.min(colToNumber(sourceColumns[0].col), selectedColumn));
-    const endCol = numberToCol(Math.max(colToNumber(sourceColumns[sourceColumns.length - 1].col), selectedColumn));
-    args.range = `${startCol}${startRow}:${endCol}${endRow}`;
+    let startColumn = Math.min(colToNumber(sourceColumns[0].col), selectedColumn);
+    let endColumn = Math.max(colToNumber(sourceColumns[sourceColumns.length - 1].col), selectedColumn);
+    if (args["record-id-col"] && /^[A-Za-z]+$/.test(String(args["record-id-col"]).trim())) {
+      const column = colToNumber(args["record-id-col"]);
+      if (column < headerInfo.startCol || column > headerInfo.endCol) {
+        throw new Error("Record ID column is outside the declared header range");
+      }
+      startColumn = Math.min(startColumn, column);
+      endColumn = Math.max(endColumn, column);
+    }
+    args.range = `${numberToCol(startColumn)}${startRow}:${numberToCol(endColumn)}${endRow}`;
+    if (args["record-id-col"]) sourceIndex(args["record-id-col"], parseRange(args.range));
 
     const tables = listBaseTables(args);
     const defaultTableIndex = defaultBaseTableIndex(tables, args["base-url"]);
@@ -1582,40 +1591,44 @@ async function interactiveSetup(args) {
     }));
     args["base-attachment-field"] = await askChoice(prompter, "选择目标附件字段", attachmentChoices);
 
-    const normalSourceColumns = sourceColumns.filter((item) => item.col !== args["attachment-col"]);
-    const writableFields = fields.filter(field => isWritableBaseField(field) && field.name !== args["base-attachment-field"]);
-    const fieldMap = Object.create(null);
-    console.log("\n字段映射：每个目标字段只分配一次；直接回车跳过。");
-    for (const source of normalSourceColumns) {
-      const available = writableFields.filter(field => !Object.values(fieldMap).includes(field.name));
-      const autoIndex = available.findIndex((field) => field.name === source.header);
-      const choices = [
-        { label: "跳过", value: "" },
-        ...available.map((field) => ({
-          label: field.name,
-          detail: field.type || field.id,
-          value: field.name,
-        })),
-      ];
-      const selected = await askChoice(prompter, `源列 ${source.label}`, choices, {
-        defaultIndex: autoIndex >= 0 ? autoIndex + 1 : 0,
+    if (args["record-id-col"]) {
+      console.log("\n已指定现有记录 ID 列：仅向对应记录追加附件，不写入普通字段或兜底标题。");
+    } else {
+      const normalSourceColumns = sourceColumns.filter((item) => item.col !== args["attachment-col"]);
+      const writableFields = fields.filter(field => isWritableBaseField(field) && field.name !== args["base-attachment-field"]);
+      const fieldMap = Object.create(null);
+      console.log("\n字段映射：每个目标字段只分配一次；直接回车跳过。");
+      for (const source of normalSourceColumns) {
+        const available = writableFields.filter(field => !Object.values(fieldMap).includes(field.name));
+        const autoIndex = available.findIndex((field) => field.name === source.header);
+        const choices = [
+          { label: "跳过", value: "" },
+          ...available.map((field) => ({
+            label: field.name,
+            detail: field.type || field.id,
+            value: field.name,
+          })),
+        ];
+        const selected = await askChoice(prompter, `源列 ${source.label}`, choices, {
+          defaultIndex: autoIndex >= 0 ? autoIndex + 1 : 0,
+        });
+        if (selected) fieldMap[source.col] = selected;
+      }
+      args["field-map"] = JSON.stringify(fieldMap);
+
+      const textLikeFields = writableFields.filter((field) => {
+        const type = String(field.type).toLowerCase();
+        return !type || type.includes("text");
       });
-      if (selected) fieldMap[source.col] = selected;
-    }
-    args["field-map"] = JSON.stringify(fieldMap);
+      const titleChoices = [
+        { label: "不使用标题字段", value: "" },
+        ...textLikeFields.map((field) => ({ label: field.name, detail: field.type || field.id, value: field.name })),
+      ];
+      args["title-field"] = await askChoice(prompter, "选择兜底标题字段", titleChoices);
 
-    const textLikeFields = writableFields.filter((field) => {
-      const type = String(field.type).toLowerCase();
-      return !type || type.includes("text");
-    });
-    const titleChoices = [
-      { label: "不使用标题字段", value: "" },
-      ...textLikeFields.map((field) => ({ label: field.name, detail: field.type || field.id, value: field.name })),
-    ];
-    args["title-field"] = await askChoice(prompter, "选择兜底标题字段", titleChoices);
-
-    if (!Object.keys(fieldMap).length && !args["title-field"]) {
-      throw new Error("至少需要映射一个普通字段，或选择一个兜底标题字段来创建 Base 记录。");
+      if (!Object.keys(fieldMap).length && !args["title-field"]) {
+        throw new Error("至少需要映射一个普通字段，或选择一个兜底标题字段来创建 Base 记录。");
+      }
     }
 
     if (!args["dry-run"]) {

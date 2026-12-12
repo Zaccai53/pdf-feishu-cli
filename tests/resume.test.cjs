@@ -3060,3 +3060,51 @@ for(const direction of ['sheet-to-base','base-to-sheet'])test(`Blank attachment 
  const f=blankAttachmentColumnFixture(t,direction),r=await realReadlineWizard(t,f,f.answers,{endAfterLastAnswer:true});succeeds(r);assert.equal(r.answered,f.answers.length);assert(r.stdout.includes('Done.'));assert(!r.stdout.includes('输入无效'));
  if(direction==='sheet-to-base')assert.equal(f.read('appended-attachments.json').length,1);else assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',C2:'A.pdf',A3:'Invoice B',C3:'B.pdf'});
 });
+
+function existingRecordWizard(t, options={}) {
+ const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--field-map'),2);f.args.splice(f.args.indexOf('--range'),2);f.args.push('--record-id-col',options.id||'A');
+ f.data.fields=options.fields||[{id:'fld-files',name:'Files',type:'attachment'}];f.data.headers=options.headers||['Record ID','Files'];f.data.values=options.values||[['rec-existing',[{fileToken:'token-A',name:'A.pdf'}]]];
+ f.answers=['',options.headerRange||'A1:B1','',options.endRow||'2','B','',''];f.update();return f;
+}
+function existingOnlyAppended(f, count=1) {
+ assert(!f.calls().some(c=>['+record-batch-create','+cells-set'].includes(c.args[1])));
+ assert.equal(f.read('appended-attachments.json').length,count);assert.equal(f.read('appended-attachments.json')[0].recordId,'rec-existing');
+}
+test('Existing record wizard: attachment-only Base needs no creation fields',t=>{
+ const f=existingRecordWizard(t),r=f.runInteractive(['--yes'],f.answers);succeeds(r);assert(r.stdout.includes('仅向对应记录追加附件'));assert(!r.stdout.includes('字段映射'));existingOnlyAppended(f);
+});
+test('Existing record wizard: preserves explicit mapping and title and resumes a complete-parameter checkpoint',t=>{
+ const f=existingRecordWizard(t,{fields:[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:'text'}],headers:['Record ID','Files','Title'],headerRange:'A1:C1',values:[['rec-existing',[{fileToken:'token-A',name:'A.pdf'}],'ignored ordinary text']]});
+ f.args.push('--range','A2:C2','--field-map','{"C":"Title"}','--title-field','Title');succeeds(f.run());const before=fs.readFileSync(path.join(f.root,'state.json')),calls=f.calls().length;
+ f.args.splice(f.args.indexOf('--range'),2);succeeds(f.runInteractive(['--yes'],f.answers));assert.deepEqual(mutations(f.calls().slice(calls)),[]);assert(before.equals(fs.readFileSync(path.join(f.root,'state.json'))));existingOnlyAppended(f);
+});
+for(const [name,id,headers,values]of[
+ ['leading','A',['','Files','Title'],['rec-existing',[{fileToken:'token-A',name:'A.pdf'}],'normal']],
+ ['trailing','C',['Title','Files',''],['normal',[{fileToken:'token-A',name:'A.pdf'}],'rec-existing']],
+])test(`Existing record wizard: includes an explicitly named ${name} ID column in the declared read range`,t=>{
+ const f=existingRecordWizard(t,{id,headers,values:[values],headerRange:'A1:C1'});succeeds(f.runInteractive(['--yes'],f.answers));existingOnlyAppended(f);const reads=f.calls().filter(c=>c.args[1]==='+cells-get');assert.equal(reads.at(-1).args[reads.at(-1).args.indexOf('--range')+1],'A2:C2');
+});
+for(const id of ['C','0','3'])test(`Existing record wizard: rejects out-of-range ID column ${id} before selecting a Base table`,t=>{
+ const f=existingRecordWizard(t,{id}),r=f.runInteractive(['--yes'],f.answers.slice(0,5));refuses(r);assert.match(r.stderr,/column|Column/);assert(!f.calls().some(c=>c.args[0]==='base'));assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+for(const id of [null,'',' ',0,false,{},[]])test(`Existing record wizard: later invalid ID ${JSON.stringify(id)} refuses the whole plan`,t=>{
+ const f=existingRecordWizard(t,{endRow:'3',values:[['rec-existing',[{fileToken:'token-A',name:'A.pdf'}]],[id,[{fileToken:'token-B',name:'B.pdf'}]]]}),r=f.runInteractive(['--yes'],f.answers);refuses(r);assert.match(r.stderr,/Row 3 has attachments but no record_id string/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));assert(!fs.existsSync(path.join(f.root,'cache')));
+});
+test('Existing record wizard: numeric ID keeps its relative source index',t=>{
+ const f=existingRecordWizard(t,{id:'1',headers:['Record ID','Files'],headerRange:'C1:D1'});f.answers[4]='D';succeeds(f.runInteractive(['--yes'],f.answers));existingOnlyAppended(f);
+});
+test('Existing record wizard: rows without attachments do not require an ID',t=>{
+ const f=existingRecordWizard(t,{endRow:'3',values:[['rec-existing',[{fileToken:'token-A',name:'A.pdf'}]],[null,null]]});succeeds(f.runInteractive(['--yes'],f.answers));existingOnlyAppended(f);
+});
+test('Existing record wizard: dry-run remains a preview without state or append',t=>{
+ const f=existingRecordWizard(t),r=f.runInteractive(['--dry-run','--yes'],f.answers);succeeds(r);assert(r.stdout.includes('rec-existing'));assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+test('Existing record wizard: default confirmation remains preview only',t=>{
+ const f=existingRecordWizard(t),r=f.runInteractive([],f.answers.concat(''));succeeds(r);assert(r.stdout.includes('\"record_id\": \"rec-existing\"'));assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+test('Existing record wizard: creation mode still requires a mapped field or fallback title',t=>{
+ const f=existingRecordWizard(t);f.args.splice(f.args.indexOf('--record-id-col'),2);const r=f.runInteractive(['--yes'],f.answers.concat('',''));refuses(r);assert.match(r.stderr,/至少需要映射一个普通字段/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+test('Existing record wizard: actual readline appends without creation-only questions',async t=>{
+ const f=existingRecordWizard(t),r=await realReadlineWizard(t,f,f.answers,{endAfterLastAnswer:true});succeeds(r);assert.equal(r.answered,7);assert(r.stdout.includes('Done.'));existingOnlyAppended(f);
+});
