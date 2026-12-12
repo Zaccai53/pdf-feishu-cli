@@ -24,6 +24,8 @@ log.push({args,cwd:process.cwd()});fs.writeFileSync(path.join(root,'log.json'),J
 const replies=data.commandReplies||{},replyKey=args[1]+':'+(args.includes('--offset')?option('--offset'):'');
 const reply=Object.hasOwn(replies,replyKey)?replies[replyKey]:replies[args[1]];
 if(reply){
+ if(reply.stdoutBase64)process.stdout.write(Buffer.from(reply.stdoutBase64,'base64'));
+ if(reply.stderrBase64)process.stderr.write(Buffer.from(reply.stderrBase64,'base64'));
  if(Object.hasOwn(reply,'rawStdout'))process.stdout.write(reply.rawStdout);
  if(Object.hasOwn(reply,'rawStderr'))process.stderr.write(reply.rawStderr);
  if(reply.signal)process.kill(process.pid,reply.signal);
@@ -129,6 +131,7 @@ else if((args[0]==='docs'&&args[1]==='+media-download')||(args[0]==='base'&&args
  if(data.creationOutput==='empty')process.exit(0);
  if(data.creationOutput==='whitespace'){console.log('   ');process.exit(0);}
  if(data.creationOutput==='stderr'){console.error(JSON.stringify(reply));process.exit(0);}
+ if(data.creationCorruptOutput){const raw=Buffer.from(JSON.stringify({...reply,diagnostic:'PRIVATE_BYTE_MARKER'})),marker=Buffer.from('PRIVATE_BYTE_MARKER'),at=raw.indexOf(marker);process[data.creationCorruptOutput].write(Buffer.concat([raw.subarray(0,at),Buffer.from([255]),raw.subarray(at+marker.length)]));process.exit(0);}
  console.log(JSON.stringify(reply));
 }
 else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
@@ -150,6 +153,7 @@ else if(args[0]==='base'&&args[1]==='+record-upload-attachment'){
  if(uploadFailure==='nonzero'){console.error('synthetic failure after append');process.exit(2);}
  if(uploadFailure==='signal'){process.kill(process.pid,'SIGTERM');}
  if(uploadFailure==='ok-false'){console.log(JSON.stringify({ok:false,error:{message:'synthetic failure after append'}}));process.exit(0);}
+ if(data.uploadCorruptOutput){process[data.uploadCorruptOutput].write(Buffer.concat([Buffer.from('{\"diagnostic\":\"PRIVATE_'),Buffer.from([255]),Buffer.from('\"}') ]));process.exit(0);}
  console.log('{}');
 }
 else if(args[0]==='sheets'&&args[1]==='+cells-set'){
@@ -2513,4 +2517,46 @@ for (const legacyDirectory of [false, true]) test(`Portable filenames: verified 
   assert.equal(fs.readFileSync(old, 'utf8'), pdf(token));
   assert.equal(after.downloadedAt, receipt.downloadedAt);
   assert.deepEqual(f.state().resume, state.resume);
+});
+
+function encodedReply(data, bytes = [255]) {
+ const raw = Buffer.from(JSON.stringify(data)), marker = Buffer.from('PRIVATE_BYTE_MARKER'), at = raw.indexOf(marker);
+ assert(at >= 0);
+ return Buffer.concat([raw.subarray(0, at), Buffer.from(bytes), raw.subarray(at + marker.length)]).toString('base64');
+}
+for (const stream of ['stdout', 'stderr']) for (const [label, bytes] of [['invalid', [255]], ['truncated', [195]], ['overlong', [192, 175]]]) {
+ test(`CLI byte integrity: ${stream} ${label} read data stops before migration writes`, t => {
+  const f = fixture(t); f.data.records[0].fields.Title = 'PRIVATE_BYTE_MARKER';
+  const body = { data: { records: f.data.records, has_more: false } };
+  f.data.commandReplies = { '+record-list': { [`${stream}Base64`]: encodedReply(body, bytes), ...(stream === 'stderr' ? { rawStdout: 'synthetic operation log' } : {}), status: 0 } }; f.update();
+  const result = f.run(); refuses(result); assert.match(result.stderr, /invalid UTF-8/);
+  assert(!result.stderr.includes('PRIVATE')); assert.deepEqual(mutations(f.calls()), []);
+  assert(!fs.existsSync(path.join(f.root, 'state.json')));
+ });
+}
+for (const stream of ['stdout', 'stderr']) test(`CLI byte integrity: valid ${stream} Chinese emoji and literal replacement character survive`, t => {
+ const f = fixture(t), title = '合成中文😀原样�'; f.data.records[0].fields.Title = title;
+ const body = JSON.stringify({ data: { records: f.data.records, has_more: false } });
+ f.data.commandReplies = { '+record-list': { [`${stream}Base64`]: Buffer.from(body).toString('base64'), ...(stream === 'stderr' ? { rawStdout: 'synthetic operation log' } : {}), status: 0 } }; f.update();
+ succeeds(f.run()); assert.equal(f.read('cells.json').A2, title);
+});
+for (const stream of ['stdout', 'stderr']) test(`CLI byte integrity: corrupt ${stream} creation receipt retains durable unknown result`, t => {
+ const f = fixture(t, 'sheet-to-base'); f.data.creationCorruptOutput = stream; f.update();
+ const first = f.run(); refuses(first); assert.match(first.stderr, /invalid UTF-8/);
+ assert(f.state().unconfirmedCreation); assert.equal(f.state().resume.version, 2);
+ assert.equal(f.read('created-records.json').length, 1); assert(!f.calls().some(c => c.args[1] === '+record-upload-attachment'));
+ const before = f.calls().length; refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+ assert.equal(f.read('created-records.json').length, 1);
+});
+for (const stream of ['stdout', 'stderr']) test(`CLI byte integrity: corrupt ${stream} appended attachment receipt is not replayed`, t => {
+ const f = fixture(t, 'sheet-to-base'); f.data.uploadCorruptOutput = stream; f.update();
+ const first = f.run(); refuses(first); assert.match(first.stderr, /invalid UTF-8/);
+ assert(f.state().unconfirmedAttachmentUpload); assert.equal(f.state().resume.version, 2);
+ assert.equal(f.read('appended-attachments.json').length, 1);
+ const before = f.calls().length; refuses(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+ assert.equal(f.read('appended-attachments.json').length, 1);
+});
+test('CLI byte integrity: nonzero command with corrupt diagnostics still reports its exit status safely', t => {
+ const f = fixture(t); f.data.commandReplies = { '+record-list': { stderrBase64: Buffer.from([255]).toString('base64'), status: 2 } }; f.update();
+ const result = f.run(); refuses(result); assert.match(result.stderr, /exit 2/); assert.deepEqual(mutations(f.calls()), []);
 });

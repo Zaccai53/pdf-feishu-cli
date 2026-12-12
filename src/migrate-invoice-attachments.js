@@ -6,6 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const readline = require("readline");
 const { spawnSync } = require("child_process");
+const { TextDecoder } = require("util");
 const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock } = require("./migration-state");
 
 let commandTimeoutSeconds = 300;
@@ -158,7 +159,7 @@ function runLark(args, options = {}) {
   const command = `lark-cli ${args.slice(0, 2).join(" ")}`;
   const result = spawnSync("lark-cli", args, {
     cwd: options.cwd || process.cwd(),
-    encoding: "utf8",
+    encoding: null,
     maxBuffer: 50 * 1024 * 1024,
     timeout: commandTimeoutSeconds * 1000,
     killSignal: "SIGTERM",
@@ -175,12 +176,21 @@ function runLark(args, options = {}) {
     throw new Error(`${command} failed (${code}); inspect migration progress before retrying writes`);
   }
 
-  const stdout = result.stdout ? result.stdout.trim() : "";
-  const stderr = result.stderr ? result.stderr.trim() : "";
+  const status = result.signal ? `signal ${result.signal}` : `exit ${result.status}`;
+  const decode = bytes => bytes ? new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim() : "";
+  let stdout, stderr;
+  try {
+    stdout = decode(result.stdout);
+    stderr = decode(result.stderr);
+  } catch {
+    // Never replace malformed bytes inside an apparently successful receipt.
+    // Nonzero exits retain their safe diagnostic without decoding raw output.
+    if (result.status !== 0) throw new Error(`${command} failed (${status}); inspect migration progress before retrying writes`);
+    throw new Error(`${command} returned invalid UTF-8 output; inspect migration progress before retrying writes`);
+  }
   const parsed = parseJson(stdout) || parseJson(stderr);
 
   if (result.status !== 0 || parsed?.ok === false) {
-    const status = result.signal ? `signal ${result.signal}` : `exit ${result.status}`;
     const response = parsed?.ok === false ? "; response reported ok=false" : "";
     throw new Error(`${command} failed (${status}${response}); inspect migration progress before retrying writes`);
   }
