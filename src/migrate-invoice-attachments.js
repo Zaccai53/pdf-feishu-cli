@@ -955,7 +955,10 @@ function migrateRowsLocked(rows, args, stateFile) {
         // cache name, which another independent migration may replace.
         uploadDirectory = fs.mkdtempSync(path.join(tempRoot, ".upload-"));
         const trimmedName = (attachment.localName || attachment.name).trim();
-        const uploadName = !trimmedName || trimmedName === "." || trimmedName === ".."
+        const sourceName = attachment.name.trim();
+        // Preserve the established upload fallback for nameless/dot names,
+        // even when their download/cache component was made portable above.
+        const uploadName = !sourceName || sourceName === "." || sourceName === ".."
           ? `attachment-${index + 1}.pdf` : trimmedName;
         const uploadFile = path.join(uploadDirectory, uploadName);
         try { fs.linkSync(temporaryPath, uploadFile); }
