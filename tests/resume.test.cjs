@@ -163,6 +163,18 @@ else if(args[0]==='sheets'&&args[1]==='+cells-set'){
 }else{console.error('Unexpected fake lark command');process.exit(90);}
 `;
   fs.writeFileSync(path.join(bin, 'lark-cli'), mock, { mode: 0o755 });
+  // Windows cannot execute the fixture's Unix shebang script from PATH.
+  // Keep the same synthetic CLI process and argv, launching it through Node
+  // only at the test transport boundary; production invocation is unchanged.
+  const transport = path.join(root, 'fake-lark-transport.cjs');
+  fs.writeFileSync(transport, `const cp=require('node:child_process'),path=require('node:path'),original=cp.spawnSync;
+cp.spawnSync=function(command,args,options){
+ return command==='lark-cli'
+  ? original(process.execPath,[path.join(process.env.MIGRATION_TEST_ROOT,'fake-bin','lark-cli'),...args],options)
+  : original(command,args,options);
+};
+`);
+  const transportArgs = process.platform === 'win32' ? ['--require', transport] : [];
   const prompter = path.join(root, 'fake-prompter.cjs');
   fs.writeFileSync(prompter, `const answers=JSON.parse(process.env.MIGRATION_TEST_ANSWERS);
 require('node:readline').createInterface=()=>({question(prompt,callback){
@@ -194,18 +206,18 @@ process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted a
   return {
     root, args, data,
     update() { fs.writeFileSync(path.join(root, 'input.json'), JSON.stringify(data)); },
-    run(extra = [], { preload, script = cli } = {}) { return spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), script, ...args, ...extra], {
+    run(extra = [], { preload, script = cli } = {}) { return spawnSync(process.execPath, [...transportArgs, ...(preload ? ['--require', preload] : []), script, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root }, encoding: 'utf8', timeout: 15000,
     }); },
     start(extra = [], { preload } = {}) {
-      const child=spawn(process.execPath,[...(preload?['--require',preload]:[]),cli,...args,...extra],{
+      const child=spawn(process.execPath,[...transportArgs,...(preload?['--require',preload]:[]),cli,...args,...extra],{
         cwd:root,env:{PATH:bin,MIGRATION_TEST_ROOT:root},stdio:['ignore','pipe','pipe'],
       });
       let stdout='',stderr='';child.stdout.on('data',chunk=>{stdout+=chunk});child.stderr.on('data',chunk=>{stderr+=chunk});
       const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(status,signal)=>resolve({status,signal,stdout,stderr}))});
       return {child,done};
     },
-    runInteractive(extra = [], answers = []) { return spawnSync(process.execPath, ['--require', prompter, cli, ...args, ...extra], {
+    runInteractive(extra = [], answers = []) { return spawnSync(process.execPath, [...transportArgs, '--require', prompter, cli, ...args, ...extra], {
       cwd: root, env: { PATH: bin, MIGRATION_TEST_ROOT: root, MIGRATION_TEST_ANSWERS:JSON.stringify(answers) }, encoding:'utf8', timeout:15000,
     }); },
     read(name) { return JSON.parse(fs.readFileSync(path.join(root, name), 'utf8')); },

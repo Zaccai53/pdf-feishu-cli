@@ -19,6 +19,6 @@
     "feishu-invoice-migrate": "./src/migrate-invoice-attachments.js"
   },
   "scripts": {
-    "check": "node --check src/migrate-invoice-attachments.js && node --check src/migration-state.js && node --test tests/*.test.cjs"
+    "check": "node scripts/check.cjs"
   }
 }
