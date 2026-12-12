@@ -2443,6 +2443,8 @@ function legacyWrappedCli(f){
  if(fs.existsSync(jsonParser))fs.copyFileSync(jsonParser,path.join(f.root,'checkpoint-json.js'));
  const inspection=path.join(path.dirname(cli),'checkpoint-inspection.js');
  if(fs.existsSync(inspection))fs.copyFileSync(inspection,path.join(f.root,'checkpoint-inspection.js'));
+ const index=path.join(path.dirname(cli),'download-index.js');
+ if(fs.existsSync(index))fs.copyFileSync(index,path.join(f.root,'download-index.js'));
  return file;
 }
 for(const [format,value]of [['records',{value:0}],['matrix',{text:false}]])test(`Wrapped values: ${format} a changed legacy plan refuses resume without overwriting cells or receipts`,t=>{
@@ -2763,4 +2765,49 @@ for(const [label,option,raw]of[
 
 test('Base query: sort wrapper extra settings cannot silently disappear during normalization',t=>{
  const f=fixture(t),r=f.run(['--base-sort-json','{"sort_config":[{"field":"Title"}],"PRIVATE_IGNORED":{"desc":true}}','--dry-run-json']);refuses(r);assert.equal(r.stdout,'');assert.match(r.stderr,/wrapper must contain only sort_config/);assert(!r.stderr.includes('PRIVATE_IGNORED'));assert.deepEqual(f.calls(),[]);
+});
+
+function downloadIndexes(f) {
+ const root=path.join(f.root,'downloads');return fs.existsSync(root)?fs.readdirSync(root).filter(file=>/^attachment-index-.*\.html$/.test(file)).map(file=>path.join(root,file)):[];
+}
+function indexedFiles(index) {
+ const {fileURLToPath,pathToFileURL}=require('node:url'),html=fs.readFileSync(index,'utf8');
+ return [...html.matchAll(/<a href="([^"]+)"/g)].map(match=>fileURLToPath(new URL(match[1].replace(/&amp;/g,'&').replace(/&#39;/g,"'"),pathToFileURL(index))));
+}
+test('Download index: completed export connects business values and Sheet rows to exact local bytes',t=>{
+ const f=fixture(t);f.data.records.push({record_id:'rec-empty',fields:{Title:'No documents',Files:[]}});f.update();const r=f.run(['--write-download-index']);succeeds(r);const [index]=downloadIndexes(f),html=fs.readFileSync(index,'utf8');assert.equal(downloadIndexes(f).length,1);assert.match(r.stdout,/Download index:/);assert.match(html,/3 条记录 · 2 个已核验文件/);assert.match(html,/Invoice A/);assert.match(html,/Sheet A2/);assert.match(html,/Sheet 第 4 行/);assert.match(html,/无附件/);assert.match(html,/base-fixture/);assert.match(html,/tab-fixture/);assert.equal(indexedFiles(index).length,2);for(const [i,file]of indexedFiles(index).entries())assert.equal(fs.readFileSync(file,'utf8'),pdf('token-'+['A','B'][i]));
+});
+test('Download index: the existing default export creates no index',t=>{const f=fixture(t);succeeds(f.run());assert.deepEqual(downloadIndexes(f),[]);});
+test('Download index: an empty source creates an explicit zero-result index',t=>{
+ const f=fixture(t);f.data.records=[];f.update();succeeds(f.run(['--write-download-index']));const [index]=downloadIndexes(f);assert.match(fs.readFileSync(index,'utf8'),/0 条记录 · 0 个已核验文件/);assert.deepEqual(indexedFiles(index),[]);assert.deepEqual(mutations(f.calls()),[]);
+});
+test('Download index: completed unindexed checkpoint can produce unique indexes without repeating migration effects',t=>{
+ const f=fixture(t);succeeds(f.run());const state=fs.readFileSync(path.join(f.root,'state.json')),before=f.calls().length;succeeds(f.run(['--write-download-index']));const [first]=downloadIndexes(f),bytes=fs.readFileSync(first);succeeds(f.run(['--write-download-index']));assert.equal(downloadIndexes(f).length,2);assert(fs.readFileSync(first).equals(bytes));assert(fs.readFileSync(path.join(f.root,'state.json')).equals(state));assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+test('Download index: repeated display filenames still open their distinct owning attachments',t=>{
+ const f=fixture(t);f.data.records=[{record_id:'rec-many',fields:{Title:'Many PDFs',Files:[{file_token:'token-one',name:'invoice.pdf'},{file_token:'token-two',name:'invoice.pdf'}]}}];f.update();succeeds(f.run(['--write-download-index']));const files=indexedFiles(downloadIndexes(f)[0]);assert.equal(new Set(files).size,2);assert.deepEqual(files.map(file=>fs.readFileSync(file,'utf8')),[pdf('token-one'),pdf('token-two')]);
+});
+test('Download index: special filenames, portable question marks and untrusted text retain safe usable links',t=>{
+ const f=fixture(t),name="合同 #1?% & '😀.pdf";f.data.records=[{record_id:'rec-special',fields:{Title:'<img src=x onerror=alert(1)> & "客户"\n第二行',Files:[{file_token:'token-special',name}]}}];f.update();succeeds(f.run(['--write-download-index']));const [index]=downloadIndexes(f),html=fs.readFileSync(index,'utf8'),[file]=indexedFiles(index);assert.equal(fs.readFileSync(file,'utf8'),pdf('token-special'));assert.match(html,/%23/);assert.match(html,/%25/);assert.match(html,/%F0%9F%98%80/);assert(!html.includes('<img'));assert(!html.includes('<script'));assert.match(html,/&lt;img src=x onerror=alert\(1\)&gt;/);assert(!path.basename(file).includes('?'));assert.match(html,/default-src 'none'/);assert(!html.includes(f.root));
+});
+for(const mode of ['--dry-run','--dry-run-json'])test(`Download index: ${mode} retains its read-only contract and creates no directory`,t=>{
+ const f=fixture(t),r=f.run(['--write-download-index',mode]);succeeds(r);assert(!fs.existsSync(path.join(f.root,'downloads')));assert(!fs.existsSync(path.join(f.root,'state.json')));assert.deepEqual(mutations(f.calls()),[]);if(mode==='--dry-run-json')assert.equal(JSON.parse(r.stdout).format,'pdf-feishu-migration-preview');
+});
+test('Download index: forward misuse is rejected before a missing-parameter wizard or external CLI',t=>{
+ const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--attachment-col'),2);const r=f.run(['--write-download-index']);refuses(r);assert.match(r.stderr,/only supported for base-to-sheet/);assert.deepEqual(f.calls(),[]);
+});
+for(const phase of ['download','readback'])test(`Download index: a failed ${phase} cannot produce a completed result index`,t=>{
+ const f=fixture(t);if(phase==='download')f.data.downloadModes={'token-B':'denied'};else f.data.readbackWrong=true;f.update();refuses(f.run(['--write-download-index']));assert.deepEqual(downloadIndexes(f),[]);
+});
+for(const phase of ['open','write'])test(`Download index: ${phase} failure distinguishes completed migration and retry has no remote write or download`,t=>{
+ const f=fixture(t),preload=path.join(f.root,'index-output-failure.cjs');fs.writeFileSync(preload,`const fs=require('node:fs'),path=require('node:path'),open=fs.openSync,write=fs.writeFileSync;let descriptor;fs.openSync=function(file,...args){if(typeof file==='string'&&path.basename(file).startsWith('attachment-index-')){if(${JSON.stringify(phase)}==='open')throw Error('synthetic index output denied');descriptor=open.call(this,file,...args);return descriptor;}return open.call(this,file,...args)};fs.writeFileSync=function(file,...args){if(${JSON.stringify(phase)}==='write'&&file===descriptor)throw Error('synthetic index write failure');return write.call(this,file,...args)};`);const r=f.run(['--write-download-index'],{preload});refuses(r);assert.match(r.stderr,/downloads and Sheet writes completed/);assert.match(r.stderr,/checkpoint was retained/);assert.deepEqual(downloadIndexes(f),[]);assert(Object.values(f.state().records).every(record=>record.complete));const before=f.calls().length;succeeds(f.run(['--write-download-index']));assert.equal(downloadIndexes(f).length,1);assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+for(const mode of ['missing','changed'])test(`Download index: a file ${mode} after migration is not described as verified and retry only repairs that file`,t=>{
+ const f=fixture(t),preload=path.join(f.root,'index-file-changed.cjs'),marker=path.join(f.root,'changed-once'),stateFile=fs.realpathSync(f.root)+path.sep+'state.json';fs.writeFileSync(preload,`const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=function(from,to,...args){const result=rename.call(this,from,to,...args);if(to===${JSON.stringify(stateFile)}&&!fs.existsSync(${JSON.stringify(marker)})){const state=JSON.parse(fs.readFileSync(to,'utf8'));if(state.records&&Object.keys(state.records).length===2&&Object.values(state.records).every(record=>record.complete)){const file=state.records['rec-A'].downloadedTokens['token-A'].path;fs.writeFileSync(${JSON.stringify(marker)},'owned fixture changed');${mode==='missing'?'fs.unlinkSync(file)':'fs.writeFileSync(file,"different bytes")'};}}return result};`);const r=f.run(['--write-download-index'],{preload});refuses(r);assert.match(r.stderr,/downloads and Sheet writes completed/);assert.deepEqual(downloadIndexes(f),[]);assert(Object.values(f.state().records).every(record=>record.complete));const before=f.calls().length;succeeds(f.run(['--write-download-index']));const effects=mutations(f.calls().slice(before));assert.equal(effects.length,1);assert.equal(effects[0].args[1],'+record-download-attachment');assert.equal(downloadIndexes(f).length,1);
+});
+test('Download index: unrelated files and older outputs are excluded from the selected-result index',t=>{
+ const f=fixture(t);succeeds(f.run());fs.writeFileSync(path.join(f.root,'downloads','private-unrelated.pdf'),'not selected');const original=f.state().records['rec-A'].downloadedTokens['token-A'].path;f.data.queryRecords=[f.data.records[1]];f.data.requiredQuery={'filter-json':{conditions:[['Title','==','Invoice B']]}};f.update();succeeds(f.run(['--state-file',path.join(f.root,'selected-state.json'),'--base-filter-json',JSON.stringify(f.data.requiredQuery['filter-json']),'--write-download-index']));const [index]=downloadIndexes(f),files=indexedFiles(index);assert.equal(files.length,1);assert.equal(fs.readFileSync(files[0],'utf8'),pdf('token-B'));assert(!fs.readFileSync(index,'utf8').includes('private-unrelated'));assert(!files.includes(original));
+});
+test('Download index: moving the entire output directory preserves all relative attachment links',t=>{
+ const f=fixture(t);succeeds(f.run(['--write-download-index']));const [first]=downloadIndexes(f),moved=path.join(f.root,'moved bundle');fs.renameSync(path.join(f.root,'downloads'),moved);const index=path.join(moved,path.basename(first));assert.deepEqual(indexedFiles(index).map(file=>fs.readFileSync(file,'utf8')),[pdf('token-A'),pdf('token-B')]);
 });

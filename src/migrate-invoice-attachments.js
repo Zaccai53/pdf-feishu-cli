@@ -11,6 +11,7 @@ const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock }
 
 const { inspectCheckpoint } = require("./checkpoint-inspection");
 const { parseCheckpointJson } = require("./checkpoint-json");
+const { writeDownloadIndex } = require("./download-index");
 
 let commandTimeoutSeconds = 300;
 
@@ -47,6 +48,7 @@ Options:
   --inspect-state                    Read a checkpoint and print local progress JSON; no lark-cli, migration locks or writes.
   --state-file                       Resume checkpoint file. Default: auto-generated under ./.migration-state/.
   --download-dir                     Reverse mode local attachment output directory.
+  --write-download-index             After reverse migration, write an offline HTML index of verified local attachments.
   --sheet-start-row                  Reverse mode first target row. Default: 2.
   --sheet-attachment-col             Reverse mode target Sheet column for attachment file names.
   --base-view-id                     Reverse mode optional Base view ID or name.
@@ -63,7 +65,7 @@ Options:
 
 function parseArgs(argv) {
   const inspecting = argv.some(value => value === "--inspect-state" || value.startsWith("--inspect-state="));
-  const booleanOptions = new Set(["dry-run", "dry-run-json", "help", "yes"]);
+  const booleanOptions = new Set(["dry-run", "dry-run-json", "write-download-index", "help", "yes"]);
   const valueOptions = new Set([
     "direction", "sheet-url", "spreadsheet-token", "base-url", "sheet-id",
     "range", "header-range", "attachment-col", "base-token", "table-id",
@@ -1298,8 +1300,10 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
   fs.mkdirSync(downloadRoot, { recursive: true });
   console.log(`Resume state: ${stateFile}`);
   console.log(`Attachment files: ${downloadRoot}`);
+  const indexRecords = [];
 
   for (const row of rows) {
+    const indexAttachments = [];
     const recordState = Object.hasOwn(state.records, row.recordId) ? state.records[row.recordId] : { downloadedTokens: {}, writtenCells: {} };
     recordState.downloadedTokens = resumeDictionary(recordState.downloadedTokens);
     recordState.writtenCells ||= {};
@@ -1315,6 +1319,7 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       const saved = recordState.downloadedTokens[attachment.token];
       if (downloadIsCurrent(saved, destination, attachment.size)) {
         console.log(`Record ${row.recordId} attachment ${index + 1}/${row.attachments.length}: already downloaded, skipping`);
+        if (args["write-download-index"]) indexAttachments.push({ name: attachment.name, path: destination, size: saved.size, sha256: saved.sha256 });
         continue;
       }
       fs.mkdirSync(recordDir, { recursive: true });
@@ -1369,6 +1374,7 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
       };
       state.records[row.recordId] = recordState;
       saveState(stateFile, state);
+      if (args["write-download-index"]) indexAttachments.push({ name: attachment.name, path: destination, ...receipt });
     }
 
     for (const [col, value] of Object.entries(row.sheetCells)) {
@@ -1381,6 +1387,20 @@ function migrateReverseRowsLocked(rows, args, stateFile) {
     }
     recordState.complete = true;
     saveState(stateFile, state);
+    if (args["write-download-index"]) indexRecords.push({ recordId: row.recordId, sheetRow: row.sheetRow, sheetCells: row.sheetCells, attachments: indexAttachments });
+  }
+  if (args["write-download-index"]) {
+    try {
+      const file = writeDownloadIndex(indexRecords, {
+        downloadRoot,
+        source: { base: args["base-token"], table: args["table-id"], attachmentField: args["base-attachment-field"], ...(args["base-view-id"] ? { view: args["base-view-id"] } : {}), ...(args.baseQuery || {}) },
+        target: { spreadsheet: migrationScope(args).spreadsheet, sheet: args["sheet-id"], attachmentColumn: args["sheet-attachment-col"] },
+        fieldMap: readFieldMap(args["field-map"]),
+      });
+      console.log(`Download index: ${file}`);
+    } catch (error) {
+      throw new Error(`Attachment downloads and Sheet writes completed, but the download index was not created: ${error.message}. The checkpoint was retained; retry the same command after correcting the local file or output problem.`);
+    }
   }
 }
 
@@ -1672,6 +1692,7 @@ async function main() {
   args.identity ||= "user";
   args.direction ||= "sheet-to-base";
   if (args.direction === "reverse") args.direction = "base-to-sheet";
+  if (args["write-download-index"] && args.direction !== "base-to-sheet") throw new Error("--write-download-index is only supported for base-to-sheet migrations.");
   normalizeBaseQuery(args);
   normalizeResourceReferences(args);
   if (args["dry-run-json"]) {
