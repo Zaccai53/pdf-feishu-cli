@@ -558,11 +558,39 @@ function extractSheets(info) {
   }));
 }
 
-function extractTables(payload) {
-  return collectObjects(payload, (item) => item.table_id || item.tableId || (item.id && item.name)).map((item) => ({
-    id: item.table_id || item.tableId || item.id,
-    name: item.name || item.table_name || item.tableName || item.table_id || item.tableId || item.id,
-  }));
+function listBaseTables(args) {
+  const tables = [], seen = new Set();
+  let total;
+  const bad = detail => { throw new Error(`Invalid or incomplete Base table list: ${detail}; no migration writes were performed`); };
+  while (true) {
+    const output = runLark(["base", "+table-list", "--as", args.identity,
+      "--base-token", args["base-token"], "--offset", String(tables.length), "--limit", "100"]);
+    const data = output?.data ?? output;
+    if (!data || !Array.isArray(data.tables) || !Number.isSafeInteger(data.total) || data.total < 0) bad("expected tables and total");
+    if (data.truncated === true || data.is_truncated === true || data.complete === false) bad("truncated response");
+    if (total === undefined) total = data.total;
+    if (total !== data.total || tables.length + data.tables.length > total) bad("table total changed or does not match the page");
+    if (typeof data.has_more === "boolean" && data.has_more !== (tables.length + data.tables.length < total)) bad("pagination disagrees with total");
+    if (!data.tables.length && tables.length < total) bad("empty unfinished page");
+    for (const table of data.tables) {
+      if (!table || typeof table !== "object" || Array.isArray(table)) bad("invalid table object");
+      const ids = [table.id, table.table_id, table.tableId].filter(value => value !== undefined);
+      if (!ids.length || ids.some(id => typeof id !== "string" || !id.trim()) || new Set(ids).size !== 1) bad("missing or conflicting table ID");
+      const id = ids[0], name = table.name ?? table.table_name ?? table.tableName ?? id;
+      if (typeof name !== "string" || !name.trim()) bad("invalid table name");
+      if (seen.has(id)) bad("duplicate table ID across pages");
+      seen.add(id);tables.push({ id, name });
+    }
+    if (tables.length === total) return tables;
+  }
+}
+
+function defaultBaseTableIndex(tables, url) {
+  const id = extractQueryParam(url, "table");
+  if (!id) return 0;
+  const index = tables.findIndex(table => table.id === id);
+  if (index < 0) throw new Error("The Base URL table is absent from the complete table list; review the URL and access before choosing a table. No migration writes were performed.");
+  return index;
 }
 
 // The current CLI returns one page plus total, despite the "all fields" label.
@@ -1501,19 +1529,8 @@ async function interactiveSetup(args) {
       value: item.col,
     })));
 
-    const tablePayload = runLark([
-      "base",
-      "+table-list",
-      "--as",
-      args.identity,
-      "--base-token",
-      args["base-token"],
-      "--limit",
-      "100",
-    ]);
-    const tables = extractTables(tablePayload);
-    const urlTableId = extractQueryParam(args["base-url"], "table");
-    const defaultTableIndex = Math.max(0, tables.findIndex((table) => table.id === urlTableId));
+    const tables = listBaseTables(args);
+    const defaultTableIndex = defaultBaseTableIndex(tables, args["base-url"]);
     const table = await askChoice(prompter, "选择目标 Base 数据表", tables.map((item) => ({
       label: item.name,
       detail: item.id,
@@ -1587,19 +1604,8 @@ async function reverseInteractiveSetup(args) {
     normalizeResourceReferences(args);
     if (!args["base-token"]) throw new Error("无法从 Base URL 解析 base token，请改用 --base-token。");
 
-    const tablePayload = runLark([
-      "base",
-      "+table-list",
-      "--as",
-      args.identity,
-      "--base-token",
-      args["base-token"],
-      "--limit",
-      "100",
-    ]);
-    const tables = extractTables(tablePayload);
-    const urlTableId = extractQueryParam(args["base-url"], "table");
-    const defaultTableIndex = Math.max(0, tables.findIndex((table) => table.id === urlTableId));
+    const tables = listBaseTables(args);
+    const defaultTableIndex = defaultBaseTableIndex(tables, args["base-url"]);
     const table = await askChoice(prompter, "选择源 Base 数据表", tables.map((item) => ({
       label: item.name,
       detail: item.id,

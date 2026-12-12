@@ -55,7 +55,10 @@ if(args[0]==='base'&&args[1]==='+record-list'){
  console.log(JSON.stringify(data.bareMatrix?body:{data:body}));
 }
 else if(args[0]==='sheets'&&args[1]==='+workbook-info')console.log(JSON.stringify({ok:true,data:{sheets:[{sheet_id:'tab-fixture',title:'Sheet',row_count:2}]}}));
-else if(args[0]==='base'&&args[1]==='+table-list')console.log(JSON.stringify({items:[{table_id:'table-fixture',name:'Invoices'}]}));
+else if(args[0]==='base'&&args[1]==='+table-list'){
+ const tables=data.tables||[{id:'table-fixture',name:'Invoices'}],offset=Number(option('--offset')||0),size=data.tablePageSize||Number(option('--limit')||100);
+ console.log(JSON.stringify({ok:true,data:{tables:tables.slice(offset,offset+size),total:tables.length}}));
+}
 else if(args[0]==='base'&&args[1]==='+field-list'){
  if(data.fieldListDenied){console.error('synthetic Base field permission denied');process.exit(2);}
  const offset=args.includes('--offset')?Number(option('--offset')):0;
@@ -2860,4 +2863,72 @@ test('Source numbers: unmapped Sheet cells and cell metadata retain their previo
 });
 test('Source numbers: unconsumed Base fields and wrapper metadata are not included in numeric checks',t=>{
  const f=rawNumberFixture(t,'base-to-sheet','{"text":"Visible title","value":9007199254740993,"metadata":{"number":1e400}}');f.rawNumberPayload.records[0].fields.Unmapped='__UNMAPPED__';f.setRawNumberSource();f.data.commandReplies['+record-list'].rawStdout=f.data.commandReplies['+record-list'].rawStdout.replace('"__UNMAPPED__"','9007199254740993');f.update();succeeds(f.run());assert.equal(f.read('cells.json').A2,'Visible title');
+});
+
+function tableWizardFixture(t,direction='base-to-sheet') {
+  const f=fixture(t,direction),missing=direction==='sheet-to-base'?'--attachment-col':'--sheet-attachment-col';
+  f.args.splice(f.args.indexOf(missing),2);
+  f.wizardAnswers=direction==='sheet-to-base'?['','','','','2','','','','']:['','','','','','2',''];
+  f.tableCalls=()=>f.calls().filter(c=>c.args[1]==='+table-list');
+  return f;
+}
+function tablePage(tables,total=tables.length,extra={}) { return {ok:true,data:{tables,total,...extra}}; }
+function noTableWizardEffects(f,result) {
+  refuses(result);assert.deepEqual(mutations(f.calls()),[]);
+  for(const name of ['state.json','downloads','cache'])assert(!fs.existsSync(path.join(f.root,name)),name);
+}
+for(const direction of ['sheet-to-base','base-to-sheet']) {
+  test(`Table wizard: ${direction} selects URL table 101 after reading all pages`,t=>{
+    const f=tableWizardFixture(t,direction);
+    f.data.tables=Array.from({length:101},(_,i)=>({id:i?'tbl-page-'+(i+1):'table-fixture',name:i===100?'Requested invoice archive':'Invoices '+(i+1)}));
+    f.data.expectedTableId='tbl-page-101';f.args.push('--base-url','https://example.com/base/base-fixture?table=tbl-page-101');f.update();
+    const result=f.runInteractive(['--yes'],f.wizardAnswers);succeeds(result);
+    assert.match(result.stdout,/Requested invoice archive/);
+    assert.deepEqual(f.tableCalls().map(c=>c.args[c.args.indexOf('--offset')+1]),['0','100']);
+    assert(f.calls().filter(c=>c.args.includes('--table-id')).every(c=>c.args[c.args.indexOf('--table-id')+1]==='tbl-page-101'));
+    assert(mutations(f.calls()).length>0);
+  });
+  test(`Table wizard: ${direction} advances by a short page rather than the requested limit`,t=>{
+    const f=tableWizardFixture(t,direction);f.data.tables=[{id:'table-fixture',name:'First'},{id:'tbl-2',name:'Second'},{id:'tbl-3',name:'Third'}];f.data.tablePageSize=2;
+    f.data.expectedTableId='tbl-3';f.args.push('--base-url','https://example.com/base/base-fixture?table=tbl-3');f.update();
+    const result=f.runInteractive(['--yes'],f.wizardAnswers);succeeds(result);
+    assert.deepEqual(f.tableCalls().map(c=>c.args[c.args.indexOf('--offset')+1]),['0','2']);
+    assert(f.calls().filter(c=>c.args.includes('--table-id')).every(c=>c.args[c.args.indexOf('--table-id')+1]==='tbl-3'));
+  });
+  test(`Table wizard: ${direction} refuses an absent URL table instead of selecting the first`,t=>{
+    const f=tableWizardFixture(t,direction);f.args.push('--base-url','https://example.com/base/base-fixture?table=tbl-missing');f.update();
+    const answers=direction==='sheet-to-base'?['','','','','2']:[];
+    const result=f.runInteractive(['--yes'],answers);noTableWizardEffects(f,result);assert.match(result.stderr,/URL table is absent/);
+    assert(!f.calls().some(c=>c.args[1]==='+field-list'));
+  });
+  test(`Table wizard: ${direction} preserves the ordinary one-page default`,t=>{
+    const f=tableWizardFixture(t,direction);const result=f.runInteractive(['--yes'],f.wizardAnswers);succeeds(result);
+    assert.equal(f.tableCalls().length,1);assert(f.calls().filter(c=>c.args.includes('--table-id')).every(c=>c.args[c.args.indexOf('--table-id')+1]==='table-fixture'));
+  });
+  test(`Table wizard: ${direction} does not list tables for complete noninteractive parameters`,t=>{
+    const f=fixture(t,direction);succeeds(f.run());assert(!f.calls().some(c=>c.args[1]==='+table-list'));
+  });
+  test(`Table wizard: ${direction} reports an empty Base without migration effects`,t=>{
+    const f=tableWizardFixture(t,direction);f.data.tables=[];f.update();const answers=direction==='sheet-to-base'?['','','','','2']:[];
+    const result=f.runInteractive(['--yes'],answers);noTableWizardEffects(f,result);assert.match(result.stderr,/No choices available/);
+  });
+}
+for(const scenario of [
+  {name:'missing table array',pages:[{ok:true,data:{items:[],total:1}}]},
+  {name:'string total',pages:[tablePage([], '1')]},
+  {name:'negative total',pages:[tablePage([], -1)]},
+  {name:'invalid table object',pages:[tablePage([null])]},
+  {name:'conflicting table ID aliases',pages:[tablePage([{id:'tbl-one',table_id:'tbl-other',name:'Invoices'}])]},
+  {name:'empty table name',pages:[tablePage([{id:'tbl-one',name:''}])]},
+  {name:'duplicate ID within a page',pages:[tablePage([{id:'tbl-one',name:'First'},{id:'tbl-one',name:'Duplicate'}])]},
+  {name:'repeated later page',pages:[tablePage([{id:'tbl-one',name:'First'}],2),tablePage([{id:'tbl-one',name:'Again'}],2)]},
+  {name:'changing total',pages:[tablePage([{id:'tbl-one',name:'First'}],2),tablePage([{id:'tbl-two',name:'Second'}],3)]},
+  {name:'empty unfinished later page',pages:[tablePage([{id:'tbl-one',name:'First'}],2),tablePage([],2)]},
+  {name:'page exceeds total',pages:[tablePage([{id:'tbl-one',name:'First'},{id:'tbl-two',name:'Second'}],1)]},
+  {name:'truncated later page',pages:[tablePage([{id:'tbl-one',name:'First'}],2),tablePage([{id:'tbl-two',name:'Second'}],2,{truncated:true})]},
+  {name:'has_more disagrees with total',pages:[tablePage([{id:'tbl-one',name:'First'}],2,{has_more:false})]},
+]) test(`Table wizard: refuses ${scenario.name} before choosing or migrating`,t=>{
+  const f=tableWizardFixture(t);f.data.commandReplies={};scenario.pages.forEach((body,index)=>{f.data.commandReplies['+table-list:'+index]={body}});f.update();
+  const result=f.runInteractive(['--yes'],[]);noTableWizardEffects(f,result);assert.match(result.stderr,/Invalid or incomplete Base table list/);
+  assert(!f.calls().some(c=>['+field-list','+record-list','+workbook-info'].includes(c.args[1])));
 });

@@ -527,3 +527,11 @@ node src/migrate-invoice-attachments.js \
 20 位发票编号、长流水号等标识应在源端存成**文本**，并映射到文本字段／单元格，保留前导零。工具不从数字猜回编号、不自动改型，也不能恢复源端或上游 CLI 已舍入的位数。此保护不提供任意精度十进制运算或所有小数词法形式的精确保留；普通数值继续按 JavaScript／目标接口的数值语义处理。
 
 依据 [官方 CLI 1.0.97 响应解码](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/helpers.go)，Base 响应采用 `UseNumber`；[导出数据模型](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/recordexport/dataset.go) 也允许保留 `json.Number`。但安装版 CLI 的本地合成写入 dry-run 中，数值 `9007199254740993` 已在请求计划中显示为 `9007199254740992`，同一编号的字符串保持原值。因此不能依靠 CLI 自动保证大整数精度；这里也不声称官方服务通常返回 `1e400` 或已经验证真实业务数据。
+
+## 完整数据表选择（0.1.41）
+
+正向和反向交互向导现在按 `+table-list` 的 `total` 读取全部页面，`offset` 按每页实际返回的数据表数推进。超过 100 张表或服务端返回短页时，后续数据表也会出现在选择中；Base URL 的 `table` 指向后续页时，默认选择对应的实际表。URL 指定表不在完整返回列表中时停止并要求核对链接与访问权限，不再悄悄把第一页首表作为默认目标。没有指定表的 URL 仍默认第一张表，用户仍可在完整列表中选择其他表。
+
+无效列表、变化或不一致的总数、重复表 ID、未结束的空页与明确截断在显示数据表选择和迁移动作前停止，不创建迁移检查点或附件输出目录。此检查不能提供服务端目录快照；读取期间 Base 结构仍可能改变，需要源和目标稳定。
+
+依据官方 CLI 1.0.97 的 [数据表命令](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/table_list.go)、[单页执行](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/table_ops.go) 和 [分页请求](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/helpers.go)：`offset`／`limit` 是隐藏的兼容参数，命令执行一次请求并返回 `tables`／`total`，不会代工具自动读后续页。已用安装版 CLI 的本地合成 `--dry-run` 核对实际请求参数，没有执行真实 API。完整参数的非交互迁移不新增数据表列表调用、权限、范围身份或检查点字段。
