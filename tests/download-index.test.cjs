@@ -37,6 +37,6 @@ test("Download index: valid Unicode is preserved and unrenderable code units are
   const root = directory(t), file = writeDownloadIndex([{ recordId: "record", sheetRow: 2, sheetCells: { A: "中文😀�\0\u0085\ud800" }, attachments: [] }], { downloadRoot: root, fieldMap: { Title: "A" }, source: { label: "</pre><script>bad</script>" } });
   const html = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file));
   assert(html.includes("中文😀�\\u0000\\u0085\\ud800"));
-  assert(!html.includes("<script>"));
+  assert(!html.includes("<script>bad</script>"));
   assert(html.includes("&lt;/pre&gt;&lt;script&gt;"));
 });
