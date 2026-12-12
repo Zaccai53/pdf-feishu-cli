@@ -189,10 +189,10 @@ cp.spawnSync=function(command,args,options){
   const transportArgs = process.platform === 'win32' ? ['--require', transport] : [];
   const prompter = path.join(root, 'fake-prompter.cjs');
   fs.writeFileSync(prompter, `const answers=JSON.parse(process.env.MIGRATION_TEST_ANSWERS);
-require('node:readline').createInterface=()=>({question(prompt,callback){
+require('node:readline').createInterface=()=>Object.assign(new(require('node:events').EventEmitter)(),{question(prompt,callback){
  if(!answers.length)throw Error('Unscripted prompt: '+prompt);
  const answer=answers.shift();queueMicrotask(()=>callback(answer));
-},close(){}});
+},close(){this.emit('close')}});
 process.on('beforeExit',()=>{if(answers.length){console.error('Unused scripted answers');process.exitCode=91;}});
 `);
   const data = {
@@ -2932,3 +2932,57 @@ for(const scenario of [
   const result=f.runInteractive(['--yes'],[]);noTableWizardEffects(f,result);assert.match(result.stderr,/Invalid or incomplete Base table list/);
   assert(!f.calls().some(c=>['+field-list','+record-list','+workbook-info'].includes(c.args[1])));
 });
+
+function realReadlineWizard(t,f,answers,{flags=['--yes'],preload,endOnExhaustion=true,endAfterLastAnswer=false}={}) {
+  const transport=process.platform==='win32'?['--require',path.join(f.root,'fake-lark-transport.cjs')]:[];
+  const child=spawn(process.execPath,[...transport,...(preload?['--require',preload]:[]),cli,...f.args,...flags],{
+    cwd:f.root,env:{PATH:path.join(f.root,'fake-bin'),MIGRATION_TEST_ROOT:f.root},stdio:['pipe','pipe','pipe'],timeout:15000,
+  });
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGTERM')});
+  let stdout='',stderr='',answered=0,prompts=0,lastPromptLength=-1,ended=false;
+  child.stdin.on('error',()=>{});child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
+  child.stdout.on('data',chunk=>{
+    stdout+=chunk;
+    if(!stdout.endsWith(': ')||lastPromptLength===stdout.length)return;
+    lastPromptLength=stdout.length;prompts+=1;
+    if(answered<answers.length){const line=answers[answered++]+'\n';if(endAfterLastAnswer&&answered===answers.length){ended=true;child.stdin.end(line)}else child.stdin.write(line)}
+    else if(endOnExhaustion&&!ended){ended=true;child.stdin.end()}
+  });
+  child.stderr.on('data',chunk=>{stderr+=chunk});
+  return new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(status,signal)=>resolve({status,signal,stdout,stderr,answered,prompts,inputEnded:ended}))});
+}
+function eofWizardFixture(t,direction) {
+  const f=fixture(t,direction),missing=direction==='sheet-to-base'?'--attachment-col':'--sheet-attachment-col';f.args.splice(f.args.indexOf(missing),2);
+  f.answers=direction==='sheet-to-base'?['','','','','2','','','','']:['','','','','','2',''];return f;
+}
+function noReadlineEffects(f,result) {
+  refuses(result);assert.equal(result.signal,null);assert.match(result.stderr,/Input (closed|failed).*wizard/);assert(!result.stdout.includes('Done.'));
+  assert.deepEqual(mutations(f.calls()),[]);for(const name of ['state.json','cache','downloads'])assert(!fs.existsSync(path.join(f.root,name)),name);
+  assert(!/UnhandledPromiseRejection|unhandledRejection|PRIVATE_INPUT|ERR_USE_AFTER_CLOSE/.test(result.stderr));
+}
+for(const direction of ['sheet-to-base','base-to-sheet']) {
+  for(const flags of [[],['--yes'],['--dry-run']])test(`Wizard input: ${direction} EOF at first choice fails with ${flags[0]||'ordinary confirmation'}`,async t=>{
+    const f=eofWizardFixture(t,direction),r=await realReadlineWizard(t,f,[],{flags});noReadlineEffects(f,r);assert.equal(r.prompts,1);
+  });
+  test(`Wizard input: ${direction} EOF at a later question fails after a valid empty answer`,async t=>{
+    const f=eofWizardFixture(t,direction),r=await realReadlineWizard(t,f,['']);noReadlineEffects(f,r);assert.equal(r.answered,1);assert.equal(r.prompts,2);
+  });
+  test(`Wizard input: ${direction} already destroyed stdin fails safely`,t=>{
+    const f=eofWizardFixture(t,direction),preload=path.join(f.root,'closed-input.cjs');fs.writeFileSync(preload,"process.stdin.destroy();");noReadlineEffects(f,f.run(['--yes'],{preload}));
+  });
+  test(`Wizard input: ${direction} actual input error rejects the pending question without raw details`,async t=>{
+    const f=eofWizardFixture(t,direction),preload=path.join(f.root,'failed-input.cjs');
+    fs.writeFileSync(preload,"const r=require('node:readline'),create=r.createInterface;r.createInterface=function(...a){const rl=create.apply(this,a),question=rl.question;rl.question=function(...q){const result=question.apply(this,q);queueMicrotask(()=>process.stdin.emit('error',new Error('PRIVATE_INPUT_FAILURE')));return result};return rl};");
+    const r=await realReadlineWizard(t,f,[],{preload,endOnExhaustion:false});noReadlineEffects(f,r);assert.match(r.stderr,/Input failed/);
+  });
+  test(`Wizard input: ${direction} real empty answers and closing after the last answer complete normally`,async t=>{
+    const f=eofWizardFixture(t,direction),r=await realReadlineWizard(t,f,f.answers,{endAfterLastAnswer:true});succeeds(r);assert.equal(r.signal,null);assert.equal(r.answered,f.answers.length);assert(r.stdout.includes('Done.'));assert.equal(r.stderr,'');assert(mutations(f.calls()).length);
+  });
+  test(`Wizard input: ${direction} an answered empty final confirmation retains the preview default`,async t=>{
+    const f=eofWizardFixture(t,direction),r=await realReadlineWizard(t,f,[...f.answers,''],{flags:[],endAfterLastAnswer:true});succeeds(r);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+  });
+  test(`Wizard input: ${direction} EOF at the first resource question calls no external CLI`,async t=>{
+    const f=eofWizardFixture(t,direction);for(const option of ['--base-token','--spreadsheet-token'])f.args.splice(f.args.indexOf(option),2);
+    const r=await realReadlineWizard(t,f,[]);noReadlineEffects(f,r);assert.deepEqual(f.calls(),[]);assert.equal(r.prompts,1);
+  });
+}

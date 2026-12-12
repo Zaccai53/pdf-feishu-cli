@@ -169,9 +169,32 @@ function createPrompter() {
     input: process.stdin,
     output: process.stdout,
   });
+  let closed = Boolean(rl.closed || process.stdin.readableEnded || process.stdin.destroyed);
+  let inputFailed = Boolean(process.stdin.errored), pendingReject;
+  const inputError = () => new Error(`${inputFailed ? "Input failed" : "Input closed"} before the migration wizard was completed; no migration writes were performed. Rerun with interactive input or provide complete migration parameters.`);
+  const interrupted = () => {
+    closed = true;
+    const reject = pendingReject;
+    pendingReject = undefined;
+    if (reject) reject(inputError());
+  };
+  rl.on("close", interrupted);
+  rl.on("error", () => { inputFailed = true; interrupted(); });
   return {
     ask(question) {
-      return new Promise((resolve) => rl.question(question, (answer) => resolve(answer.trim())));
+      return new Promise((resolve, reject) => {
+        if (closed) { reject(inputError()); return; }
+        pendingReject = reject;
+        try {
+          rl.question(question, answer => {
+            pendingReject = undefined;
+            resolve(answer.trim());
+          });
+        } catch (error) {
+          pendingReject = undefined;
+          reject(error);
+        }
+      });
     },
     close() {
       rl.close();

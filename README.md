@@ -535,3 +535,11 @@ node src/migrate-invoice-attachments.js \
 无效列表、变化或不一致的总数、重复表 ID、未结束的空页与明确截断在显示数据表选择和迁移动作前停止，不创建迁移检查点或附件输出目录。此检查不能提供服务端目录快照；读取期间 Base 结构仍可能改变，需要源和目标稳定。
 
 依据官方 CLI 1.0.97 的 [数据表命令](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/table_list.go)、[单页执行](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/table_ops.go) 和 [分页请求](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/helpers.go)：`offset`／`limit` 是隐藏的兼容参数，命令执行一次请求并返回 `tables`／`total`，不会代工具自动读后续页。已用安装版 CLI 的本地合成 `--dry-run` 核对实际请求参数，没有执行真实 API。完整参数的非交互迁移不新增数据表列表调用、权限、范围身份或检查点字段。
+
+## 向导输入中断（0.1.42）
+
+交互向导还有未回答的问题时，标准输入结束、已关闭或发生输入错误，现在会明确报错并以非零状态退出，不再因悬空的回答 Promise 以退出码 0 结束。错误只说明输入中断，不回显输入内容或底层流错误。两向导的选择与确认都在迁移前；未完成向导不会创建检查点、下载／上传附件或写入目标。已提供的资源参数可能已用于读取向导元数据。
+
+已回答的空行仍选择原有默认值，完整回答后的输入关闭及向导自身清理保持正常；最后确认的空答仍默认只预览。允许合法管道输入，不要求必须 TTY；完整参数的非交互用法、`--yes`、两种预览、迁移身份和检查点协议不变。需要脚本执行时，提供完整迁移参数；`--yes` 只跳过执行确认，不能补出向导所需的选择。
+
+[Node 18 readline 文档](https://nodejs.org/download/release/v18.20.8/docs/api/readline.html#event-close) 将输入结束与 `rl.close()` 都列为关闭事件。工具只拒绝仍在等待回答的问题，已答题和自身 finally 关闭不会额外制造失败或未处理拒绝。
