@@ -61,9 +61,34 @@ test('inspection does not acquire a lock or invoke any filesystem mutator',t=>{
 test('only the checkpoint is opened; receipts cannot make inspection read arbitrary files',t=>{
  const{root,file}=fixture(t,{resume:binding(),records:{rec:{downloadedTokens:{t:downloaded()}}}});const open=fs.openSync,calls=[];fs.openSync=(...args)=>{calls.push(args);return open(...args)};try{inspectCheckpoint(file);}finally{fs.openSync=open;}assert.deepEqual(calls,[[file,'r']]);assert.deepEqual(fs.readdirSync(root),['checkpoint.json']);
 });
-test('an atomic concurrent replacement yields one complete byte snapshot, not mixed progress',t=>{
- const{file}=fixture(t,{resume:binding(),rows:{2:{recordId:'before'}}});const old=fs.readFileSync(file),replacement=JSON.stringify({resume:binding(),rows:{3:{recordId:'after'}}});const read=fs.readFileSync;let replaced=false;fs.readFileSync=(...args)=>{if(typeof args[0]==='number'&&!replaced){replaced=true;fs.writeFileSync(file+'.new',replacement);fs.renameSync(file+'.new',file);}return read(...args)};let r;try{r=inspectCheckpoint(file);}finally{fs.readFileSync=read;}assert.equal(r.checkpointSha256,checksum(old));assert.equal(r.rows[0].recordId,'before');assert.equal(inspectCheckpoint(file).rows[0].recordId,'after');
+test('a concurrent writer cannot mix the inspection snapshot, including an open-file replacement refusal',t=>{
+ const{file}=fixture(t,{resume:binding(),rows:{2:{recordId:'before'}}});
+ const old=fs.readFileSync(file),replacement=JSON.stringify({resume:binding(),rows:{3:{recordId:'after'}}});
+ const read=fs.readFileSync;let attempted=false,writerRefusal=null;
+ fs.readFileSync=(...args)=>{
+  if(typeof args[0]==='number'&&!attempted){
+   attempted=true;fs.writeFileSync(file+'.new',replacement);
+   try{fs.renameSync(file+'.new',file);}
+   catch(error){
+    // This is the competing writer's error, not an error in the reader.
+    // Windows can refuse replacement until the read handle is closed.
+    if(!['EACCES','EPERM','EBUSY'].includes(error.code))throw error;
+    writerRefusal=error.code;
+   }
+  }
+  return read(...args);
+ };
+ let report;try{report=inspectCheckpoint(file);}finally{fs.readFileSync=read;}
+ assert(attempted);assert.equal(report.checkpointSha256,checksum(old));assert.equal(report.rows[0].recordId,'before');
+ if(writerRefusal){
+  assert.deepEqual(fs.readFileSync(file),old,'a refused writer must not alter the old checkpoint');
+  fs.renameSync(file+'.new',file); // The reader has closed its handle now.
+ }
+ assert.equal(fs.readFileSync(file,'utf8'),replacement);
+ assert.equal(inspectCheckpoint(file).rows[0].recordId,'after');
+ t.diagnostic(writerRefusal?'competing replacement was refused until close: '+writerRefusal:'competing replacement succeeded during read');
 });
+
 test('read-only aliases preserve link identity and missing targets are not initialized',t=>{
  const{root,file}=fixture(t,{resume:binding()});const alias=path.join(root,'alias.json');fs.symlinkSync(file,alias);const inode=fs.lstatSync(alias).ino;assert.equal(inspectCheckpoint(alias).resumeVersion,1);assert.equal(fs.lstatSync(alias).ino,inode);assert.equal(fs.readlinkSync(alias),file);fs.unlinkSync(file);assert.throws(()=>inspectCheckpoint(alias),/Cannot read/);assert.deepEqual(fs.readdirSync(root),['alias.json']);
 });

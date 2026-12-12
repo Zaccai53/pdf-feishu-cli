@@ -43,7 +43,7 @@ Options:
   --title-field                      Optional Base text field used when creating records.
   --title-template                   Template for title field. Default: 发票 {{row}}.
   --record-id-col                    Upload to existing Base records using record_id from this source column.
-  --inspect-state                    Read a checkpoint and print local progress JSON; no lark-cli, locks or writes.
+  --inspect-state                    Read a checkpoint and print local progress JSON; no lark-cli, migration locks or writes.
   --state-file                       Resume checkpoint file. Default: auto-generated under ./.migration-state/.
   --download-dir                     Reverse mode local attachment output directory.
   --sheet-start-row                  Reverse mode first target row. Default: 2.
