@@ -12,3 +12,4 @@ invoice-export/
 *.base
 my-migration-state.json
 migration-state.json
+pdf-migration-demo-*/

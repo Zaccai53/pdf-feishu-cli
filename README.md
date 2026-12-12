@@ -14,6 +14,21 @@
 > [!IMPORTANT]
 > 飞书目前未通过开放接口提供“将 PDF 写为 Sheet 单元格原生附件”的能力。因此 Base → Sheet 模式会把 PDF 下载到本地，并在 Sheet 中写入附件文件名清单，不会生成 Sheet 原生附件控件。
 
+## 无需账号的离线演示
+
+只需要 Node.js 18 或更高版本，无需安装依赖或 lark-cli，也无需飞书登录。在源码目录运行：
+
+```sh
+node scripts/demo.cjs
+# 或 npm run demo
+```
+
+脚本创建新的 `pdf-migration-demo-*` 目录，生成两份带有“SIMULATED DEMO”标记的有效 PDF 和合成业务数据，实际运行现有迁移 CLI：Sheet → 本地模拟 Base → 本地模拟 Sheet，并生成可直接打开的附件 HTML 索引。同一行多附件及不同记录的同名附件均包含在示例中。它再用本次原检查点重跑两个方向，核实已确认的创建、上传、下载和单元格写入没有重复；仍会重新读取合成源并另生成索引。
+
+查看输出的 `DEMO.md`、`demo-result.json`、`simulated-data.json`、`calls.json` 和 `logs/` 可核对结果。下载目录内的索引与 PDF 采用相对链接，可以一起移动后阅读；检查点中的本次路径不因此变成可跨目录续传。可用 `node scripts/demo.cjs --output NEW_DIRECTORY` 指定新目录，已有文件、目录或符号链接一律拒绝，不覆盖旧输出。
+
+**演示全部为模拟数据，不是真实发票或飞书操作。** 独立 Node 子进程通过显式 preload，将且仅将已知 `lark-cli` 命令转到随包的本地替身；未知外部命令硬失败，不回退到系统 CLI。迁移子进程不继承 `NODE_OPTIONS`、`NODE_PATH`、`PATH` 或账号配置环境变量，不修改 HOME、不加载真实账号配置、不启动 HTTP 服务，也不访问业务 API。替身仅覆盖这一合成场景，不验证真实权限、网络、服务端行为或所有官方响应。正常迁移入口和默认参数没有改变；操作真实数据仍按下方安装、授权和预览步骤进行。
+
 ## 环境要求
 
 - Node.js 18 或更高版本

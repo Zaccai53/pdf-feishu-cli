@@ -13,5 +13,5 @@ const tests = fs.readdirSync(path.join(root, 'tests'), { withFileTypes: true })
   .filter(entry => entry.isFile() && entry.name.endsWith('.test.cjs'))
   .map(entry => path.join('tests', entry.name)).sort();
 if (!tests.length) { console.error('No regression test files found'); process.exit(1); }
-for (const file of ['src/migrate-invoice-attachments.js', 'src/migration-state.js', 'src/checkpoint-inspection.js', 'src/checkpoint-json.js', 'src/download-index.js', 'scripts/check.cjs']) run(['--check', file]);
+for (const file of ['src/migrate-invoice-attachments.js', 'src/migration-state.js', 'src/checkpoint-inspection.js', 'src/checkpoint-json.js', 'src/download-index.js', 'scripts/demo.cjs', 'scripts/demo-lark.cjs', 'scripts/check.cjs']) run(['--check', file]);
 run(['--test', ...tests]);
