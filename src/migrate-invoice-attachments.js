@@ -32,6 +32,7 @@ Usage:
     --field-map '{"A":"发票号码","B":"开票日期","C":"金额"}'
 
 Options:
+  --version                          Print this CLI package name/version offline; standalone, no other options.
   --direction                        sheet-to-base (default) | base-to-sheet.
   --sheet-url, --spreadsheet-token   Spreadsheet URL or token (source forward, target reverse).
   --base-url                         Base URL (target forward, source reverse).
@@ -66,6 +67,10 @@ Options:
 }
 
 function parseArgs(argv) {
+  if (argv.some(value => value === "--version" || value.startsWith("--version="))) {
+    if (argv.length !== 1 || argv[0] !== "--version") throw new Error("--version must be used alone, exactly once, without a value.");
+    return { version: true };
+  }
   const inspecting = argv.some(value => ["--inspect-state", "--verify-downloads"].some(option => value === option || value.startsWith(`${option}=`)));
   const booleanOptions = new Set(["dry-run", "dry-run-json", "write-download-index", "help", "yes"]);
   const valueOptions = new Set([
@@ -1778,6 +1783,13 @@ function writeJsonPreview(rows, args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.version) {
+    const { name, version } = require("../package.json");
+    const valid = value => typeof value === "string" && value.length > 0 && value === value.trim() && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+    if (!valid(name) || !valid(version)) throw new Error("Cannot read this CLI package name/version metadata.");
+    process.stdout.write(`${name} ${version}\n`);
+    return;
+  }
   if (args.help) {
     process.stdout.write(usage());
     return;
