@@ -2475,3 +2475,42 @@ test('safe CLI diagnostic: missing executable has a useful local error code',t=>
  assert.match(result.stderr,/lark-cli base \+record-list/);assert.match(result.stderr,/ENOENT/);
  assert(!result.stderr.includes('base-fixture'));assert(!result.stderr.includes(f.root));assert.deepEqual(f.calls(),[]);
 });
+
+for (const [label, name] of [
+  ['reserved console', 'CON.pdf'], ['reserved printer', 'prn.invoice.pdf'],
+  ['reserved serial port', 'COM9.pdf'], ['reserved superscript port', 'LPT¹.pdf'],
+  ['embedded newline', 'invoice\n2026.pdf'], ['control character', 'invoice\u0001.pdf'],
+  ['trailing period', 'invoice.pdf.'], ['trailing space', 'invoice.pdf '],
+]) for (const direction of ['sheet-to-base', 'base-to-sheet']) test(`Portable filenames: ${direction} migrates ${label} and retains historical receipt identity`, t => {
+  const f = fixture(t, direction), token = 'portable-token';
+  if (direction === 'sheet-to-base') f.data.values = [['Invoice', [{ fileToken: token, name }]]];
+  else f.data.records = [{ record_id: 'rec-portable', fields: { Title: 'Invoice', Files: [{ file_token: token, name }] } }];
+  f.update(); succeeds(f.run());
+  const file = direction === 'sheet-to-base' ? f.calls().find(c => c.args[1] === '+record-upload-attachment').file : null;
+  const receipt = direction === 'base-to-sheet' ? exportReceipt(f, 'rec-portable', token) : f.state().rows['2'].uploadedTokens[token];
+  const physical = file ? file.name : path.basename(receipt.path);
+  assert(!/[\u0000-\u001f<>:"/\\|?*]/.test(physical), 'physical component contains a Windows-forbidden character');
+  assert(!/[ .]$/.test(physical), 'physical component ends in a period or space');
+  assert(!/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(physical), 'upload filename is a Windows device name');
+  assert.equal(file ? file.content : fs.readFileSync(receipt.path, 'utf8'), pdf(token));
+  assert.equal(receipt.name, name, 'receipt identity must retain its historical name');
+  const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+});
+
+for (const legacyDirectory of [false, true]) test(`Portable filenames: verified CON.pdf legacy download remains resumable (${legacyDirectory ? 'legacy' : 'current'} directory)`, t => {
+  const f = fixture(t), name = 'CON.pdf', token = 'portable-legacy';
+  f.data.records = [{ record_id: 'rec-portable', fields: { Title: 'Invoice', Files: [{ file_token: token, name }] } }];
+  f.update(); succeeds(f.run());
+  const state = f.state(), receipt = state.records['rec-portable'].downloadedTokens[token], first = receipt.path;
+  const directory = legacyDirectory ? path.join(f.root, 'downloads', 'rec-portable') : path.dirname(first);
+  fs.mkdirSync(directory, { recursive: true });
+  const old = path.join(directory, '1-CON.pdf');
+  if (first !== old) fs.renameSync(first, old);
+  receipt.path = old; fs.writeFileSync(path.join(f.root, 'state.json'), JSON.stringify(state));
+  const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+  const after = exportReceipt(f, 'rec-portable', token);
+  assert.equal(fs.readFileSync(after.path, 'utf8'), pdf(token));
+  assert.equal(fs.readFileSync(old, 'utf8'), pdf(token));
+  assert.equal(after.downloadedAt, receipt.downloadedAt);
+  assert.deepEqual(f.state().resume, state.resume);
+});

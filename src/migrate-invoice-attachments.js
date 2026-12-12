@@ -625,10 +625,14 @@ function sanitizeName(name) {
 // need a byte budget, including macOS's decomposed Unicode representation.
 function localAttachmentName(name) {
   const original = String(name).replace(/[\\/:*?"<>|]/g, "_");
-  const safe = Array.from(original, character => {
+  let safe = Array.from(original, character => {
     const code = character.codePointAt(0);
-    return code >= 0xD800 && code <= 0xDFFF ? "_" : character;
-  }).join("");
+    return code < 0x20 || (code >= 0xD800 && code <= 0xDFFF) ? "_" : character;
+  }).join("").replace(/[ .]+$/g, "") || "attachment";
+  // Upload staging uses this name without a row prefix. Windows reserves
+  // device basenames even with an extension; trailing dots/spaces are also
+  // unsafe. Keep the historical receipt name separate from the physical name.
+  if (/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(safe.split(".")[0].trim())) safe = `_${safe}`;
   const bytes = text => Math.max(Buffer.byteLength(text), Buffer.byteLength(text.normalize("NFD")));
   if (safe === original && bytes(safe) <= 180) return safe;
   const extension = path.extname(safe);

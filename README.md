@@ -420,3 +420,9 @@ GitHub Actions 的 `Migration regression checks` 对 macOS、Linux、Windows 分
 检查入口使用Node枚举测试文件，再以参数列表启动内置测试运行器，不依赖shell展开通配符，Windows／Node18也可运行。Windows下测试的合成CLI通过测试专用Node适配层启动，避免Unix shebang限制；生产lark-cli调用不变，CI不代表真实Windows CLI安装已验证。
 
 超时回归在每个系统都检查实际子进程已退出以及未确认写入仍被阻止；POSIX另检查SIGTERM回调，Windows按直接终止进程的语义验证，不依赖不存在的信号回调。
+
+### Windows 附件文件名
+
+0.1.33 同时处理物理文件名中的控制字符、末尾句点／空格及 Windows 设备名（含带扩展名的 CON、PRN、COM1—9、LPT1—9 和系统保留的上标数字变体）。规范化后的物理名带稳定摘要，普通短文件名保持原样；下载与上传暂存使用同一规则。附件内容、历史计划／检查点中的名称和反向写入表格的名称保持原规则，不把改名当作新附件。已有反向下载仅在大小／摘要核对一致时复制续传，原文件保留；未知上传结果仍按原有暂停规则处理。
+
+这些限制依据 [Microsoft 文件命名说明](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)。源附件的显示名称与 Windows 可用的落盘名称可能不同；预览的 `localName` 表示物理名称。该规则不会修复旧版本已失败或不明的远端上传。
