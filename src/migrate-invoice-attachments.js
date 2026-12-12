@@ -430,10 +430,36 @@ function validateReverseMapping(args) {
   return normalized;
 }
 
-function sheetCellValue(cell) {
-  if (cell.value != null) return cell.value;
-  if (Array.isArray(cell.rich_text)) return cell.rich_text.map(part => part.text || "").join("");
+function sheetCellValue(cell, numericContext) {
+  if (cell.value != null) {
+    validateMappedNumbers(cell.value, numericContext);
+    return cell.value;
+  }
+  if (Array.isArray(cell.rich_text)) return cell.rich_text.map(part => {
+    const text = part.text || "";
+    validateMappedNumbers(text, numericContext, false);
+    return text;
+  }).join("");
   return null;
+}
+
+// Validate only values used by an actual output conversion, before building
+// the executable plan. Do not stringify Infinity to null or round identifiers.
+// Objects are ignored when String(value) would only print [object Object].
+function validateMappedNumbers(value, context, includeObjects = true) {
+  if (!context) return;
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === "number") {
+      if (!Number.isFinite(item)) throw new Error(`Cannot migrate non-finite source numbers at ${context}; no migration writes were performed.`);
+      if (Number.isInteger(item) && !Number.isSafeInteger(item)) throw new Error(`Unsafe integer source value at ${context}; store long identifiers as source text before migrating. No migration writes were performed.`);
+    } else if (Array.isArray(item)) {
+      for (const child of item) pending.push(child);
+    } else if (includeObjects && item !== null && typeof item === "object") {
+      for (const child of Object.values(item)) pending.push(child);
+    }
+  }
 }
 
 function incompleteSheetRead(value) {
@@ -744,7 +770,9 @@ function buildRows(values, args, rangeInfo, fieldMap) {
     });
     const cells = Object.create(null);
     for (const [srcCol, baseField] of Object.entries(fieldMap)) {
-      cells[baseField] = normalizeCell(sheetCellValue(row[sourceIndex(srcCol, rangeInfo)]));
+      const source = sourceIndex(srcCol, rangeInfo);
+      const context = createsRecords && attachments.length ? `Sheet ${sourceColumnLetter(source, rangeInfo)}${rowNumber}` : undefined;
+      cells[baseField] = normalizeCell(sheetCellValue(row[source], context));
     }
     if (createsRecords && titleField && cells[titleField] == null) {
       cells[titleField] = renderTemplate(args["title-template"] || "发票 {{row}}", rowNumber);
@@ -771,16 +799,26 @@ function normalizeCell(value) {
   return JSON.stringify(value);
 }
 
-function valueToSheetText(value) {
+function valueToSheetText(value, numericContext) {
   if (value == null || value === "") return "";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    validateMappedNumbers(value, numericContext);
+    return value;
+  }
   if (Array.isArray(value)) {
-    return value.map(valueToSheetText).filter((item) => item !== "").join(", ");
+    return value.map(item => valueToSheetText(item, numericContext)).filter((item) => item !== "").join(", ");
   }
   if (typeof value === "object") {
-    if (Object.hasOwn(value, "text") && value.text != null && value.text !== "") return String(value.text);
-    if (Object.hasOwn(value, "name") && value.name != null && value.name !== "") return String(value.name);
-    if (Object.hasOwn(value, "value")) return valueToSheetText(value.value);
+    if (Object.hasOwn(value, "text") && value.text != null && value.text !== "") {
+      validateMappedNumbers(value.text, numericContext, false);
+      return String(value.text);
+    }
+    if (Object.hasOwn(value, "name") && value.name != null && value.name !== "") {
+      validateMappedNumbers(value.name, numericContext, false);
+      return String(value.name);
+    }
+    if (Object.hasOwn(value, "value")) return valueToSheetText(value.value, numericContext);
+    validateMappedNumbers(value, numericContext);
     return JSON.stringify(value);
   }
   return String(value);
@@ -1248,7 +1286,7 @@ function buildReverseRows(baseRows, args, fieldMap) {
     });
     const sheetCells = {};
     for (const [baseField, sheetCol] of Object.entries(fieldMap)) {
-      sheetCells[sheetCol] = valueToSheetText(record.cells[baseField]);
+      sheetCells[sheetCol] = valueToSheetText(record.cells[baseField], `Base record ${record.recordId}, field ${baseField}`);
     }
     sheetCells[args["sheet-attachment-col"]] = attachments.map((item) => item.name).join("\n");
     return {
@@ -1441,7 +1479,7 @@ async function interactiveSetup(args) {
 
     const headerRange = await askText(prompter, "表头范围", args["header-range"] || "A1:Z1");
     const headerRows = readSheetRows(args, headerRange, { allowClipped: true });
-    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(sheetCellValue) || [];
+    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(cell => sheetCellValue(cell)) || [];
     const headerInfo = parseRange(headerRange);
     const sourceColumns = headerValues.map((value, index) => ({
       col: sourceColumnLetter(index, headerInfo),
@@ -1596,7 +1634,7 @@ async function reverseInteractiveSetup(args) {
 
     const headerRange = await askText(prompter, "目标表头范围", args["header-range"] || "A1:Z1");
     const headerRows = readSheetRows(args, headerRange, { allowClipped: true });
-    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(sheetCellValue) || [];
+    const headerValues = headerRows.find(row => row.rowNumber === parseRange(headerRange).startRow)?.cells.map(cell => sheetCellValue(cell)) || [];
     const headerInfo = parseRange(headerRange);
     const sheetColumns = headerValues.map((value, index) => ({
       col: sourceColumnLetter(index, headerInfo),

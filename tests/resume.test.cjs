@@ -2811,3 +2811,53 @@ test('Download index: unrelated files and older outputs are excluded from the se
 test('Download index: moving the entire output directory preserves all relative attachment links',t=>{
  const f=fixture(t);succeeds(f.run(['--write-download-index']));const [first]=downloadIndexes(f),moved=path.join(f.root,'moved bundle');fs.renameSync(path.join(f.root,'downloads'),moved);const index=path.join(moved,path.basename(first));assert.deepEqual(indexedFiles(index).map(file=>fs.readFileSync(file,'utf8')),[pdf('token-A'),pdf('token-B')]);
 });
+
+function rawNumberFixture(t,direction,raw,{later=false,fieldType='number',richText=false}={}) {
+ const f=fixture(t,direction);let payload,command;
+ if(direction==='sheet-to-base'){
+  f.data.fields=[{id:'fld-files',name:'Files',type:'attachment'},{id:'fld-title',name:'Title',type:fieldType}];
+  const cell=richText?{rich_text:[{type:'text',text:'__RAW_VALUE__'}]}:{value:'__RAW_VALUE__'};
+  const rows=later?[[{value:42},{value:[{fileToken:'token-A',name:'A.pdf'}]}],[cell,{value:[{fileToken:'token-B',name:'B.pdf'}]}]]:[[cell,{value:[{fileToken:'token-A',name:'A.pdf'}]}]];
+  const range=later?'A2:B3':'A2:B2';f.args[f.args.indexOf('--range')+1]=range;payload=currentSheetOutput(range,later?[2,3]:[2],['A','B'],rows);command='+cells-get';
+ }else{
+  payload={records:f.data.records.slice(0,later?2:1).map((record,i)=>({...record,fields:{...record.fields,Title:later&&i===0?42:'__RAW_VALUE__'}})),has_more:false};command='+record-list';
+ }
+ f.rawNumberPayload=payload;f.setRawNumberSource=(value=raw)=>{f.data.commandReplies={[command]:{rawStdout:JSON.stringify(payload).replace('"__RAW_VALUE__"',value),status:0}};f.update()};f.setRawNumberSource();return f;
+}
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const [label,raw]of[
+ ['unsafe positive integer','9007199254740993'],['unsafe negative integer','-9007199254740993'],
+ ['positive overflow','1e400'],['negative overflow','-1e400'],
+ ['array numeric member','["note",9007199254740993]'],['serialized object member','{"invoice":{"number":9007199254740993}}'],
+])test(`Source numbers: ${direction} ${label} refuses before any migration effect`,t=>{
+ const f=rawNumberFixture(t,direction,raw),r=f.run();refuses(r);assert.match(r.stderr,/Unsafe integer source value|non-finite source numbers/);assert(!r.stderr.includes('9007199254740993'));assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));assert(!fs.existsSync(path.join(f.root,'downloads')));assert(!fs.existsSync(path.join(f.root,'cache')));
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const [label,raw,expected,fieldType]of[
+ ['maximum safe integer','9007199254740991',9007199254740991,'number'],['minimum safe integer','-9007199254740991',-9007199254740991,'number'],
+ ['finite fraction','12.5',12.5,'number'],['long numeric source text','"00012345678901234567890"','00012345678901234567890','text'],
+])test(`Source numbers: ${direction} preserves ${label}`,t=>{
+ const f=rawNumberFixture(t,direction,raw,{fieldType});succeeds(f.run());assert.equal(direction==='sheet-to-base'?f.read('created-records.json')[0].fields.Title:f.read('cells.json').A2,expected);const before=f.calls().length;succeeds(f.run());assert.deepEqual(mutations(f.calls().slice(before)),[]);
+});
+for(const [label,raw]of [['text scalar','{"text":9007199254740993}'],['name array','{"name":["invoice",9007199254740993]}'],['recursive value','{"value":[{"value":1e400}]}']])test(`Source numbers: reverse ${label} conversion cannot hide a bad numeric member`,t=>{
+ const f=rawNumberFixture(t,'base-to-sheet',raw),r=f.run();refuses(r);assert.match(r.stderr,/Unsafe integer source value|non-finite source numbers/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+for(const raw of ['9007199254740993','1e400'])test(`Source numbers: mapped Sheet rich-text numeric segment ${raw} is checked before joining`,t=>{
+ const f=rawNumberFixture(t,'sheet-to-base',raw,{richText:true,fieldType:'text'});const r=f.run();refuses(r);assert.match(r.stderr,/Unsafe integer source value|non-finite source numbers/);assert.deepEqual(mutations(f.calls()),[]);
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const mode of ['formal','--dry-run','--dry-run-json'])test(`Source numbers: a later bad ${direction} row prevents the entire ${mode} plan before lock creation`,t=>{
+ const f=rawNumberFixture(t,direction,'9007199254740993',{later:true}),state=path.join(f.root,'never-created','progress.json');const r=f.run(['--state-file',state,...(mode==='formal'?[]:[mode])]);refuses(r);assert.match(r.stderr,/Unsafe integer source value/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.dirname(state)));assert(!fs.existsSync(path.join(f.root,'downloads')));assert(!fs.existsSync(path.join(f.root,'cache')));if(mode==='--dry-run-json')assert.equal(r.stdout,'');
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Source numbers: invalid new ${direction} input leaves an existing checkpoint, lock and target untouched`,t=>{
+ const f=rawNumberFixture(t,direction,'42');succeeds(f.run());const stateFile=path.join(f.root,'state.json'),before=fs.readFileSync(stateFile),stat=fs.statSync(stateFile),target=direction==='sheet-to-base'?fs.readFileSync(path.join(f.root,'created-records.json')):fs.readFileSync(path.join(f.root,'cells.json')),lock=stateFile+'.lock';fs.mkdirSync(lock);fs.writeFileSync(path.join(lock,'operator-note'),'keep this lock');f.setRawNumberSource('9007199254740993');const calls=f.calls().length,r=f.run();refuses(r);assert.match(r.stderr,/Unsafe integer source value/);assert(fs.readFileSync(stateFile).equals(before));assert.equal(fs.statSync(stateFile).ino,stat.ino);assert.equal(fs.statSync(stateFile).mtimeMs,stat.mtimeMs);assert.equal(fs.readFileSync(path.join(lock,'operator-note'),'utf8'),'keep this lock');assert((direction==='sheet-to-base'?fs.readFileSync(path.join(f.root,'created-records.json')):fs.readFileSync(path.join(f.root,'cells.json'))).equals(target));assert.deepEqual(mutations(f.calls().slice(calls)),[]);
+});
+test('Source numbers: an attachment-free forward row does not validate unused ordinary fields',t=>{
+ const f=rawNumberFixture(t,'sheet-to-base','9007199254740993');f.rawNumberPayload.data.ranges[0].cells[0][1]={value:[]};f.setRawNumberSource();succeeds(f.run());assert.deepEqual(mutations(f.calls()),[]);
+});
+test('Source numbers: existing-record append does not validate ordinary fields it never writes',t=>{
+ const f=rawNumberFixture(t,'sheet-to-base','9007199254740993'),area=f.rawNumberPayload.data.ranges[0];area.range=area.actual_range='A2:C2';area.col_indices.push('C');area.cells[0].push({value:'rec-existing'});f.args[f.args.indexOf('--range')+1]='A2:C2';f.setRawNumberSource();succeeds(f.run(['--record-id-col','C']));assert(!f.calls().some(c=>c.args[1]==='+record-batch-create'));assert.equal(callOption(uploadCalls(f)[0],'--record-id'),'rec-existing');
+});
+test('Source numbers: unmapped Sheet cells and cell metadata retain their previous behavior',t=>{
+ const f=rawNumberFixture(t,'sheet-to-base','9007199254740993',{fieldType:'text'}),area=f.rawNumberPayload.data.ranges[0];area.range=area.actual_range='A2:C2';area.col_indices.push('C');area.cells[0][0]={value:'Mapped title',note:{number:'__RAW_VALUE__'}};area.cells[0].push({value:'__RAW_VALUE_2__'});f.args[f.args.indexOf('--range')+1]='A2:C2';f.setRawNumberSource();f.data.commandReplies['+cells-get'].rawStdout=f.data.commandReplies['+cells-get'].rawStdout.replace('"__RAW_VALUE_2__"','1e400');f.update();succeeds(f.run());assert.equal(f.read('created-records.json')[0].fields.Title,'Mapped title');
+});
+test('Source numbers: unconsumed Base fields and wrapper metadata are not included in numeric checks',t=>{
+ const f=rawNumberFixture(t,'base-to-sheet','{"text":"Visible title","value":9007199254740993,"metadata":{"number":1e400}}');f.rawNumberPayload.records[0].fields.Unmapped='__UNMAPPED__';f.setRawNumberSource();f.data.commandReplies['+record-list'].rawStdout=f.data.commandReplies['+record-list'].rawStdout.replace('"__UNMAPPED__"','9007199254740993');f.update();succeeds(f.run());assert.equal(f.read('cells.json').A2,'Visible title');
+});
