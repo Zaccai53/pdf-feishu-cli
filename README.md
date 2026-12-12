@@ -418,3 +418,5 @@ lark-cli 执行失败时只显示业务命令、退出码／终止信号或受�
 GitHub Actions 的 `Migration regression checks` 对 macOS、Linux、Windows 分别运行 Node 18／24 的 `npm run check`。本项目不需要 npm 运行依赖，检查使用 Node 内置测试及合成 CLI，不安装或登录真实 lark-cli，不执行真实飞书迁移。动作固定完整 SHA，仓库令牌只读且不保留 Git 凭据；两个 Node 版本及三个系统独立显示结果，单任务超时 10 分钟，同一引用的新提交会取消旧运行。界面、真实账号权限及远端 API 行为仍需单独核验。工作流随分支交付，合并到默认分支后才覆盖该分支的后续提交；它不配置强制合并规则，也不发布或部署。
 
 检查入口使用Node枚举测试文件，再以参数列表启动内置测试运行器，不依赖shell展开通配符，Windows／Node18也可运行。Windows下测试的合成CLI通过测试专用Node适配层启动，避免Unix shebang限制；生产lark-cli调用不变，CI不代表真实Windows CLI安装已验证。
+
+超时回归在每个系统都检查实际子进程已退出以及未确认写入仍被阻止；POSIX另检查SIGTERM回调，Windows按直接终止进程的语义验证，不依赖不存在的信号回调。

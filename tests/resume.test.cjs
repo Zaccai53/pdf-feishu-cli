@@ -167,10 +167,11 @@ else if(args[0]==='sheets'&&args[1]==='+cells-set'){
   // Keep the same synthetic CLI process and argv, launching it through Node
   // only at the test transport boundary; production invocation is unchanged.
   const transport = path.join(root, 'fake-lark-transport.cjs');
-  fs.writeFileSync(transport, `const cp=require('node:child_process'),path=require('node:path'),original=cp.spawnSync;
+  fs.writeFileSync(transport, `const cp=require('node:child_process'),path=require('node:path'),fs=require('node:fs'),original=cp.spawnSync;
 cp.spawnSync=function(command,args,options){
- return command==='lark-cli'
-  ? original(process.execPath,[path.join(process.env.MIGRATION_TEST_ROOT,'fake-bin','lark-cli'),...args],options)
+ const file=path.join(process.env.MIGRATION_TEST_ROOT,'fake-bin','lark-cli');
+ return command==='lark-cli'&&fs.existsSync(file)
+  ? original(process.execPath,[file,...args],options)
   : original(command,args,options);
 };
 `);
@@ -2307,7 +2308,7 @@ test('Upload intent: a later unknown append preserves earlier confirmed attachme
 function commandTransportPause(f, target, recordOnly = false) {
   const child = path.join(f.root, 'paused-command.cjs');
   const marker = path.join(f.root, 'command-stop.json');
-  fs.writeFileSync(child, `const fs=require('node:fs');process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({signal:'SIGTERM',pid:process.pid}));process.exit(78)});setInterval(()=>{},1000);`);
+  fs.writeFileSync(child, `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(path.join(f.root,'command-start.json'))},JSON.stringify({pid:process.pid}));process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({signal:'SIGTERM',pid:process.pid}));process.exit(78)});setInterval(()=>{},1000);`);
   const preload = path.join(f.root, 'command-pause-preload.cjs');
   fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),original=cp.spawnSync;
 cp.spawnSync=function(command,args,options){
@@ -2322,6 +2323,16 @@ cp.spawnSync=function(command,args,options){
  return original.apply(this,arguments);
 };`);
   return { preload, marker };
+}
+
+function assertTimedCommandStopped(f) {
+  // Windows terminates SIGTERM targets without invoking a JS signal handler.
+  // Verify the actual child has exited on every platform; POSIX also verifies
+  // that the configured signal reached the handler.
+  const started = f.read('command-start.json');
+  assert(Number.isInteger(started.pid));
+  assert.throws(() => process.kill(started.pid, 0), error => error.code === 'ESRCH');
+  if (process.platform !== 'win32') assert.equal(f.read('command-stop.json').signal, 'SIGTERM');
 }
 
 test('Command timeout: every default CLI invocation has a five-minute SIGTERM budget', t => {
@@ -2345,7 +2356,7 @@ test('Command timeout: valid boundary budgets do not change migration checkpoint
 
 for(const [name,command,hold] of [['create','+record-batch-create','unconfirmedCreation'],['append','+record-upload-attachment','unconfirmedAttachmentUpload']])test(`Command timeout: ${name} after remote effect exits and retains its no-replay hold`,t=>{
  const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,command),result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});
- refuses(result);assert.match(result.stderr,/timed out after 1s/);assert.equal(f.read('command-stop.json').signal,'SIGTERM');
+ refuses(result);assert.match(result.stderr,/timed out after 1s/);assertTimedCommandStopped(f);
  const held=f.state();assert.equal(held.resume.version,2);assert(held[hold]);
  assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
  const before=f.calls().length,bytes=fs.readFileSync(path.join(f.root,'state.json'),'utf8');
@@ -2358,13 +2369,14 @@ for(const [name,command,hold] of [['create','+record-batch-create','unconfirmedC
 test('Command timeout: a metadata timeout has no checkpoint and can be retried',t=>{
  const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,'+field-list');
  const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
- assert.equal(f.read('command-stop.json').signal,'SIGTERM');assert(!fs.existsSync(path.join(f.root,'state.json')));
+ assertTimedCommandStopped(f);assert(!fs.existsSync(path.join(f.root,'state.json')));
  assert.deepEqual(mutations(f.calls()),[]);succeeds(f.run());assert.equal(f.read('created-records.json').length,1);
 });
 
 test('Command timeout: forward download failure cleans partial bytes and reuses the confirmed record',t=>{
  const f=fixture(t,'sheet-to-base'),gate=commandTransportPause(f,'+media-download');
  const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ assertTimedCommandStopped(f);
  const state=f.state(),record=state.rows['2'].recordId;assert.equal(state.resume.version,1);assert(!state.unconfirmedAttachmentUpload);
  assert.equal(f.calls().filter(c=>c.args[1]==='+record-upload-attachment').length,0);
  assert.deepEqual(fs.readdirSync(path.join(f.root,'cache')),[]);assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
@@ -2374,6 +2386,7 @@ test('Command timeout: forward download failure cleans partial bytes and reuses 
 test('Command timeout: reverse download timeout leaves no receipt or target cell writes',t=>{
  const f=fixture(t),gate=commandTransportPause(f,'+record-download-attachment');
  const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
+ assertTimedCommandStopped(f);
  assert.equal(f.calls().filter(c=>c.args[1]==='+cells-set').length,0);assert.deepEqual(f.state().records||{},{});
  for(const dir of fs.readdirSync(path.join(f.root,'downloads')))assert.deepEqual(fs.readdirSync(path.join(f.root,'downloads',dir)),[]);
  succeeds(f.run());assert.equal(f.state().records['rec-A'].complete,true);assert.equal(f.state().records['rec-B'].complete,true);
@@ -2382,7 +2395,7 @@ test('Command timeout: reverse download timeout leaves no receipt or target cell
 test('Command timeout: reverse cell timeout does not checkpoint an unverified write and safely retries the same value',t=>{
  const f=fixture(t),gate=commandTransportPause(f,'+cells-set');
  const result=f.run(['--command-timeout-seconds','1'],{preload:gate.preload});refuses(result);assert.match(result.stderr,/timed out after 1s/);
- assert.equal(f.read('command-stop.json').signal,'SIGTERM');assert.equal(f.read('cells.json').A2,'Invoice A');
+ assertTimedCommandStopped(f);assert.equal(f.read('cells.json').A2,'Invoice A');
  const record=f.state().records['rec-A'];assert(record.downloadedTokens['token-A']);assert.deepEqual(record.writtenCells,{});
  assert(!fs.existsSync(path.join(f.root,'state.json.lock')));
  succeeds(f.run());assert.equal(f.read('cells.json').A2,'Invoice A');assert.equal(f.state().records['rec-A'].complete,true);
@@ -2440,7 +2453,7 @@ for (const scenario of [
  {name:'nonzero stdout',reply:{rawStdout:'PRIVATE_RESPONSE_VALUE',status:3},expected:/exit 3/},
  {name:'JSON rejection',reply:{body:{ok:false,error:{code:403,message:'PRIVATE_RESPONSE_VALUE'}}},expected:/response reported ok=false/},
  {name:'JSON rejection on stderr',reply:{stderr:true,body:{ok:false,error:{code:'PRIVATE_RESPONSE_VALUE',message:'PRIVATE_RESPONSE_VALUE'}}},expected:/response reported ok=false/},
- {name:'signal exit',reply:{signal:'SIGTERM'},expected:/SIGTERM/},
+ {name:'signal exit',reply:{signal:'SIGTERM'},expected:process.platform==='win32'?/exit 1/:/SIGTERM/},
 ]) test(`safe CLI diagnostic: ${scenario.name} hides command values and raw response`,t=>{
  const f=fixture(t,'sheet-to-base');f.data.values[0][0]='PRIVATE_FIELD_VALUE';
  f.data.commandReplies={'+record-batch-create':scenario.reply};f.update();
