@@ -226,6 +226,8 @@ async function askChoice(prompter, label, choices, options = {}) {
         return value === needle || choiceLabel === needle || choiceLabel.startsWith(`${needle}:`);
       });
       if (matched) return matched.value;
+      const parsed = options.parseAnswer?.(answer);
+      if (parsed !== undefined) return parsed;
     }
     const index = answer ? Number(answer) - 1 : defaultIndex;
     if (Number.isInteger(index) && index >= 0 && index < choices.length) {
@@ -394,6 +396,14 @@ function sourceIndex(column, rangeInfo) {
 
 function sourceColumnLetter(index, rangeInfo) {
   return numberToCol(rangeInfo.startCol + index);
+}
+
+function headerColumnAnswer(answer, rangeInfo) {
+  if (!/^[A-Za-z]+$/.test(answer)) return undefined;
+  let column;
+  try { column = colToNumber(answer); } catch { return undefined; }
+  if (column < rangeInfo.startCol || column > rangeInfo.endCol) return undefined;
+  return numberToCol(column);
 }
 
 function readFieldMap(raw) {
@@ -1544,14 +1554,15 @@ async function interactiveSetup(args) {
     const endRowDefault = sheet.rowCount ? String(sheet.rowCount) : "";
     const endRow = await askText(prompter, "数据结束行", endRowDefault);
     if (!endRow) throw new Error("数据结束行不能为空。");
-    const startCol = sourceColumns[0].col;
-    const endCol = sourceColumns[sourceColumns.length - 1].col;
-    args.range = `${startCol}${startRow}:${endCol}${endRow}`;
-
+    console.log(`附件列也可直接输入 ${numberToCol(headerInfo.startCol)} 到 ${numberToCol(headerInfo.endCol)} 范围内的列字母，包括空表头列。`);
     args["attachment-col"] = await askChoice(prompter, "选择源附件列", sourceColumns.map((item) => ({
       label: item.label,
       value: item.col,
-    })));
+    })), { parseAnswer: answer => headerColumnAnswer(answer, headerInfo) });
+    const selectedColumn = colToNumber(args["attachment-col"]);
+    const startCol = numberToCol(Math.min(colToNumber(sourceColumns[0].col), selectedColumn));
+    const endCol = numberToCol(Math.max(colToNumber(sourceColumns[sourceColumns.length - 1].col), selectedColumn));
+    args.range = `${startCol}${startRow}:${endCol}${endRow}`;
 
     const tables = listBaseTables(args);
     const defaultTableIndex = defaultBaseTableIndex(tables, args["base-url"]);
@@ -1674,10 +1685,11 @@ async function reverseInteractiveSetup(args) {
     if (!sheetColumns.length) throw new Error("目标表头范围里没有读到任何表头。");
 
     args["sheet-start-row"] = await askText(prompter, "目标数据开始行", args["sheet-start-row"] || "2");
+    console.log(`附件清单列也可直接输入 ${numberToCol(headerInfo.startCol)} 到 ${numberToCol(headerInfo.endCol)} 范围内的列字母，包括空表头列。`);
     args["sheet-attachment-col"] = await askChoice(prompter, "选择目标附件清单列", sheetColumns.map((item) => ({
       label: item.label,
       value: item.col,
-    })));
+    })), { parseAnswer: answer => headerColumnAnswer(answer, headerInfo) });
 
     const normalFields = fields.filter((field) => field.name !== args["base-attachment-field"]);
     const fieldMap = Object.create(null);

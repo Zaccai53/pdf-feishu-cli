@@ -3007,3 +3007,56 @@ for(const shape of ['cell_values','inline'])test(`Source field ownership: sparse
 test('Source field ownership: current matrix null projection retains its normal behavior',t=>{
  const f=fixture(t);f.data.records=f.data.records.slice(0,1);f.data.records[0].fields.Title=null;f.data.listOutput=sourceMatrix(f.data.records);f.data.listOutput.fields[0]='constructor';f.update();succeeds(f.run(['--field-map','{"constructor":"A"}']));assert.equal(f.read('cells.json').A2,'');assert.equal(f.read('cells.json').B2,'A.pdf');
 });
+
+function blankAttachmentColumnFixture(t,direction,scenario={}) {
+ const f=fixture(t,direction),forward=direction==='sheet-to-base',missing=forward?'--attachment-col':'--sheet-attachment-col';
+ f.args.splice(f.args.indexOf(missing),2);
+ f.headerRange=scenario.headerRange||'A1:C1';f.attachment=scenario.attachment||'C';f.titleColumn=scenario.titleColumn||'A';
+ f.data.headers=scenario.headers||['Title','',''];
+ if(scenario.clipped)f.data.headerOutput=currentSheetOutput('D1',[1],['D'],[[{value:'Title'}]]);
+ if(forward)f.data.values=[scenario.values||['Invoice A',null,[{fileToken:'token-A',name:'A.pdf'}]]];
+ f.answers=forward?['',f.headerRange,'','2',scenario.input||f.attachment,'','',...Array(scenario.normalColumns||1).fill(''),'']:['','','',f.headerRange,'',scenario.input||f.attachment,''];
+ f.columnAnswerIndex=forward?4:5;f.expectedRange=scenario.range||'A2:C2';f.update();return f;
+}
+const blankColumnScenarios=[
+ {name:'trailing blank',input:'c'},
+ {name:'leading blank',headers:['','','Title'],attachment:'A',titleColumn:'C',values:[[{fileToken:'token-A',name:'A.pdf'}],null,'Invoice A']},
+ {name:'interior blank',headers:['Title','','Other'],attachment:'B',values:['Invoice A',[{fileToken:'token-A',name:'A.pdf'}],null],normalColumns:2},
+ {name:'clipped header with blank before it',headerRange:'C1:F1',clipped:true,attachment:'C',titleColumn:'D',range:'C2:D2',values:[[{fileToken:'token-A',name:'A.pdf'}],'Invoice A']},
+ {name:'clipped header with blank after it',headerRange:'C1:F1',clipped:true,attachment:'F',titleColumn:'D',range:'D2:F2'},
+];
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const scenario of blankColumnScenarios)test(`Blank attachment column: ${direction} selects ${scenario.name} without inventing ordinary mappings`,t=>{
+ const f=blankAttachmentColumnFixture(t,direction,scenario);succeeds(f.runInteractive(['--yes'],f.answers));
+ if(direction==='sheet-to-base'){
+  assert.deepEqual(f.read('created-records.json')[0].fields,{Title:'Invoice A'});
+  const reads=f.calls().filter(c=>c.args[1]==='+cells-get');assert.equal(reads.at(-1).args[reads.at(-1).args.indexOf('--range')+1],f.expectedRange);
+  assert.equal(f.read('appended-attachments.json').length,1);
+ }else{
+  const cells=f.read('cells.json');assert.equal(cells[f.titleColumn+'2'],'Invoice A');assert.equal(cells[f.titleColumn+'3'],'Invoice B');assert.equal(cells[f.attachment+'2'],'A.pdf');assert.equal(cells[f.attachment+'3'],'B.pdf');assert.equal(Object.keys(cells).length,4);
+ }
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Blank attachment column: ${direction} read-only preview uses the explicitly selected blank column`,t=>{
+ const f=blankAttachmentColumnFixture(t,direction),r=f.runInteractive(['--dry-run'],f.answers);succeeds(r);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+ const preview=JSON.parse(r.stdout.slice(r.stdout.lastIndexOf('\n[')));
+ if(direction==='sheet-to-base'){assert.equal(preview[0].attachments[0].token,'token-A');assert.equal(preview[0].fields['fld-title'],'Invoice A')}
+ else assert.deepEqual(preview[0].sheet_cells,{A:'Invoice A',C:'A.pdf'});
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Blank attachment column: ${direction} complete parameters still bypass header choices`,t=>{
+ const f=fixture(t,direction);f.data.headers=['','',''];
+ if(direction==='sheet-to-base'){f.args[f.args.indexOf('--range')+1]='A2:C2';f.args[f.args.indexOf('--attachment-col')+1]='C';f.data.values=[['Invoice A',null,[{fileToken:'token-A',name:'A.pdf'}]]]}
+ else f.args[f.args.indexOf('--sheet-attachment-col')+1]='C';
+ f.update();succeeds(f.run());assert(!f.calls().some(c=>c.args[1]==='+workbook-info'));
+ if(direction==='sheet-to-base')assert.equal(f.read('created-records.json')[0].fields.Title,'Invoice A');else assert.equal(f.read('cells.json').C2,'A.pdf');
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Blank attachment column: ${direction} still requires at least one usable header`,t=>{
+ const f=blankAttachmentColumnFixture(t,direction,{headers:['','','']}),answers=direction==='sheet-to-base'?f.answers.slice(0,2):f.answers.slice(0,4),r=f.runInteractive(['--yes'],answers);
+ refuses(r);assert.match(r.stderr,/没有读到任何表头/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])for(const invalid of ['B','G'])test(`Blank attachment column: ${direction} refuses ${invalid} outside declared C:F before migration`,async t=>{
+ const f=blankAttachmentColumnFixture(t,direction,blankColumnScenarios[4]),answers=[...f.answers.slice(0,f.columnAnswerIndex),invalid],r=await realReadlineWizard(t,f,answers);
+ refuses(r);assert(r.stdout.includes('输入无效'));assert(!r.stdout.includes('Done.'));assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));assert(!fs.existsSync(path.join(f.root,'downloads')));assert(!fs.existsSync(path.join(f.root,'cache')));
+});
+for(const direction of ['sheet-to-base','base-to-sheet'])test(`Blank attachment column: ${direction} actual readline accepts the blank letter and completes`,async t=>{
+ const f=blankAttachmentColumnFixture(t,direction),r=await realReadlineWizard(t,f,f.answers,{endAfterLastAnswer:true});succeeds(r);assert.equal(r.answered,f.answers.length);assert(r.stdout.includes('Done.'));assert(!r.stdout.includes('输入无效'));
+ if(direction==='sheet-to-base')assert.equal(f.read('appended-attachments.json').length,1);else assert.deepEqual(f.read('cells.json'),{A2:'Invoice A',C2:'A.pdf',A3:'Invoice B',C3:'B.pdf'});
+});
