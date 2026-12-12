@@ -10,6 +10,7 @@ const { TextDecoder } = require("util");
 const { prepareState, saveState, fileReceipt, downloadIsCurrent, withStateLock } = require("./migration-state");
 
 const { inspectCheckpoint } = require("./checkpoint-inspection");
+const { parseCheckpointJson } = require("./checkpoint-json");
 
 let commandTimeoutSeconds = 300;
 
@@ -120,13 +121,17 @@ function normalizeBaseQuery(args) {
   const parse = name => {
     let value;
     try {
-      value = JSON.parse(args[name]);
+      value = parseCheckpointJson(Buffer.from(args[name], "utf8"), { operation: "read query", allowBom: false });
       // Do not silently alter a numeric predicate while compacting JSON.
       JSON.stringify(value, (_key, item) => {
         if (typeof item === "number" && (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item)))) throw new Error();
         return item;
       });
-    } catch { throw new Error(`--${name} must contain inline JSON with finite, safely represented numbers.`); }
+    } catch (error) {
+      if (error.message.includes("duplicate JSON key")) throw new Error(`--${name} must not contain duplicate JSON keys.`);
+      if (error.message.includes("deeply nested")) throw new Error(`--${name} JSON is too deeply nested.`);
+      throw new Error(`--${name} must contain inline JSON with finite, safely represented numbers.`);
+    }
     return value;
   };
   const query = {};
@@ -142,7 +147,11 @@ function normalizeBaseQuery(args) {
     query.filter = filter; args["base-filter-json"] = JSON.stringify(filter);
   }
   if (hasSort) {
-    const raw = parse("base-sort-json"), sort = object(raw) ? raw.sort_config : raw;
+    const raw = parse("base-sort-json");
+    if (object(raw) && Object.keys(raw).some(key => key !== "sort_config")) {
+      throw new Error("--base-sort-json wrapper must contain only sort_config.");
+    }
+    const sort = object(raw) ? raw.sort_config : raw;
     if (!Array.isArray(sort) || sort.length > 10 || sort.some(item => !object(item) || !text(item.field)
       || Object.keys(item).some(key => !["field", "desc"].includes(key))
       || (Object.hasOwn(item, "desc") && typeof item.desc !== "boolean"))) {

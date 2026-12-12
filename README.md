@@ -500,7 +500,7 @@ node src/migrate-invoice-attachments.js \
 
 过滤使用 Base 原生 tuple 条件：`logic` 为 `and`／`or`，`conditions` 为 `[字段, 操作符, 值]` 数组；`empty`／`non_empty` 用 `[字段, 操作符]` 两项。不传条件或空条件表示不限制记录。排序使用按优先级排列的 `{field, desc?}` 数组，`desc` 是布尔值；也接受 `{"sort_config":[...]}` 封装。最多 10 项；空排序数组不发送有效排序覆盖，仍沿用服务端／视图顺序。
 
-只接受命令行内联 JSON，不展开 `@file`。条件／排序在入口解析并固定成紧凑 JSON，每一页重复传同一份选择，直到 `has_more=false`；没有在本地重新计算业务筛选或排序。局部验证检查结构、操作符及数值是否有限，整数须在 JavaScript 安全范围内，不静默舍入条件；字段是否存在、类型与条件值是否相容、真实权限仍由 CLI／Base 检查。支持的比较为 `==`、`!=`、`>`、`>=`、`<`、`<=`、`intersects`、`disjoint`、`empty`、`non_empty`。日期继续使用 Base 的 `ExactDate(...)` 等原生表达式，不猜测时区。
+只接受命令行内联 JSON，不展开 `@file`。任意层级的重复对象键（含转义同名键）及过深结构前置拒绝，不因后值覆盖前值而静默改变选择；`sort_config` 包装对象只能包含该键，不忽略额外顶层设置。条件／排序在入口解析并固定成紧凑 JSON，每一页重复传同一份选择，直到 `has_more=false`；没有在本地重新计算业务筛选或排序。局部验证检查结构、操作符及数值是否有限，整数须在 JavaScript 安全范围内，不静默舍入条件；字段是否存在、类型与条件值是否相容、真实权限仍由 CLI／Base 检查。支持的比较为 `==`、`!=`、`>`、`>=`、`<`、`<=`、`intersects`、`disjoint`、`empty`、`non_empty`。日期继续使用 Base 的 `ExactDate(...)` 等原生表达式，不猜测时区。
 
 **与 `--base-view-id` 组合时，显式 filter 覆盖视图 filter，非空 sort 覆盖视图 sort；不是把两套条件相交。** 两项分别覆盖对应部分，不修改或创建远端视图。此行为依据 [lark-cli 1.0.97 查询实现](https://github.com/larksuite/cli/blob/v1.0.97/shortcuts/base/record_query.go)。机器预览在 `scope.baseQuery` 列出实际条件／排序，并同时保留视图引用；人工预览在标准错误列出覆盖设置。返回的记录顺序决定目标行，附件下载只针对返回的记录。
 

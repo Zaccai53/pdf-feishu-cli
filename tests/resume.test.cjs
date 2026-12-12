@@ -2746,3 +2746,21 @@ test('Base query: human preview shows explicit overrides on stderr and keeps the
 test('Base query: a later page failure still prevents all selected downloads and target writes',t=>{
  const f=configuredQueryFixture(t);f.data.listOutputs=[{records:[f.data.records[1]],has_more:true,rev:1},{records:[f.data.records[0]],has_more:false,rev:2}];f.update();const r=f.run(queryArgs);refuses(r);assert.match(r.stderr,/revision changed/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
 });
+
+for(const [label,option,raw]of[
+ ['repeated filter logic','--base-filter-json','{"logic":"or","logic":"and","conditions":[]}'],
+ ['repeated conditions discard selection','--base-filter-json','{"conditions":[["Title","==","PRIVATE_FIRST"]],"conditions":[]}'],
+ ['escaped conditions discard selection','--base-filter-json','{"conditions":[["Title","==","PRIVATE_FIRST"]],"\\u0063onditions":[]}'],
+ ['duplicate link target','--base-filter-json','{"conditions":[["Linked","intersects",[{"id":"rec-first","id":"rec-last"}]]]}'],
+ ['duplicate object attribute','--base-filter-json','{"conditions":[["Value","==",{"__proto__":"first","__proto__":"last"}]]}'],
+ ['repeated sort direction','--base-sort-json','[{"field":"Title","desc":true,"desc":false}]'],
+ ['escaped sort field','--base-sort-json','[{"field":"PRIVATE_FIRST","fi\\u0065ld":"Title"}]'],
+ ['repeated sort wrapper','--base-sort-json','{"sort_config":[{"field":"PRIVATE_FIRST"}],"sort_config":[{"field":"Title"}]}'],
+ ['nested sort field','--base-sort-json','{"sort_config":[{"field":"PRIVATE_FIRST","field":"Title"}]}'],
+])test(`Base query: ${label} is rejected before a CLI can receive silently changed JSON`,t=>{
+ const f=fixture(t),r=f.run([option,raw,'--dry-run-json']);refuses(r);assert.equal(r.stdout,'');assert.match(r.stderr,/duplicate JSON keys/);assert(!r.stderr.includes('PRIVATE_FIRST'));assert.deepEqual(f.calls(),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));assert(!fs.existsSync(path.join(f.root,'downloads')));
+});
+
+test('Base query: sort wrapper extra settings cannot silently disappear during normalization',t=>{
+ const f=fixture(t),r=f.run(['--base-sort-json','{"sort_config":[{"field":"Title"}],"PRIVATE_IGNORED":{"desc":true}}','--dry-run-json']);refuses(r);assert.equal(r.stdout,'');assert.match(r.stderr,/wrapper must contain only sort_config/);assert(!r.stderr.includes('PRIVATE_IGNORED'));assert.deepEqual(f.calls(),[]);
+});
