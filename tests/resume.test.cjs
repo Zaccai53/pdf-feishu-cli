@@ -2604,3 +2604,84 @@ for (const direction of ['sheet-to-base', 'base-to-sheet']) {
     assert.deepEqual(f.state().metadata, state.metadata); assert(!fs.existsSync(stateFile + '.lock'));
   });
 }
+
+function machinePreview(f, extra = []) {
+  const result = f.run(['--dry-run-json', ...extra]); succeeds(result);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.format, 'pdf-feishu-migration-preview'); assert.equal(report.version, 1); assert.equal(report.dryRun, true);
+  assert.equal(report.countsBasis, 'full-plan-before-resume'); assert(Number.isFinite(Date.parse(report.generatedAt)));
+  assert.deepEqual(report.verification, { sourceRead:true, downloadAccessChecked:false, targetWriteAccessChecked:false, resumeEligibilityChecked:false });
+  assert.match(result.stderr, /^Read [0-9]+ (?:Base records|rows); [0-9]+ (?:records|rows) contain attachments\.\n$/);
+  assert.deepEqual(mutations(f.calls()), []);
+  for (const name of ['state.json','state.json.lock','downloads','cache','.migration-state']) assert(!fs.existsSync(path.join(f.root,name)), name);
+  return report;
+}
+
+test('JSON preview: forward full plan includes resolved fields and all attachment operations', t => {
+  const f = fixture(t, 'sheet-to-base');
+  f.data.values = [['发票 🧾 �', [{fileToken:'token-A',name:'A.pdf'},{fileToken:'token-B',name:'B.pdf'}]],['No attachment',[]]];f.update();
+  const r = machinePreview(f, ['--range','A2:B3','--yes']);
+  assert.equal(r.direction,'sheet-to-base');assert.deepEqual(r.counts,{sourceRows:2,plannedRows:1,rowsWithAttachments:1,attachments:2,recordsToCreate:1,attachmentsToUpload:2,attachmentsToDownload:2,cellsToWrite:0});
+  assert.equal(r.scope.spreadsheet,'sheet-fixture');assert.equal(r.scope.parameters.range,'A2:B3');assert.equal(r.scope.baseFieldBindings.attachment.id,'fld-files');
+  assert.equal(r.plan[0].operation,'create-record-and-append');assert.equal(r.plan[0].row,2);assert.deepEqual(r.plan[0].fields,{'fld-title':'发票 🧾 �'});assert.deepEqual(r.plan[0].attachments.map(x=>x.token),['token-A','token-B']);
+});
+
+test('JSON preview: reverse short pages include attachment-free rows, typed values and every target cell', t => {
+  const f = fixture(t);f.data.pageSize = 1;f.data.records[0].fields.Title = 0;f.data.records[0].fields.Files.push({file_token:'token-extra',name:'Extra.pdf'});f.data.records[1].fields.Title = false;f.data.records[1].fields.Files=[];f.update();
+  const r=machinePreview(f,['--sheet-start-row','10','--yes','--dry-run']);
+  assert.equal(r.direction,'base-to-sheet');assert.deepEqual(r.counts,{sourceRows:2,plannedRows:2,rowsWithAttachments:1,attachments:2,recordsToCreate:0,attachmentsToUpload:0,attachmentsToDownload:2,cellsToWrite:4});
+  assert.deepEqual(r.plan.map(x=>x.sheet_row),[10,11]);assert.deepEqual(r.plan.map(x=>x.sheet_cells),[{A:0,B:'A.pdf\nExtra.pdf'},{A:false,B:''}]);
+  assert.deepEqual(f.calls().filter(c=>c.args[1]==='+record-list').map(c=>callOption(c,'--offset')),['0','1']);
+  assert.equal(r.scope.downloadRoot,path.join(f.root,'downloads'));
+});
+
+test('JSON preview: existing records show append-only operations with no ordinary fields or creates',t=>{
+  const f=fixture(t,'sheet-to-base');f.data.values=[['Source title',[{fileToken:'token-A',name:'A.pdf'}],'rec-existing']];f.update();
+  const r=machinePreview(f,['--range','A2:C2','--record-id-col','C']);assert.equal(r.counts.recordsToCreate,0);assert.equal(r.plan[0].record_id,'rec-existing');assert.equal(r.plan[0].operation,'append-attachments');assert.deepEqual(r.plan[0].fields,{});
+});
+
+for(const direction of ['sheet-to-base','base-to-sheet']){
+ test(`JSON preview: ${direction} empty plan emits valid zero counts`,t=>{
+  const f=fixture(t,direction);if(direction==='sheet-to-base')f.data.values=[['No file',[]]];else f.data.records=[];f.update();
+  const r=machinePreview(f);assert.deepEqual(r.plan,[]);assert.equal(r.counts.plannedRows,0);assert.equal(r.counts.attachments,0);assert.equal(r.counts.recordsToCreate,0);assert.equal(r.counts.cellsToWrite,0);
+ });
+ test(`JSON preview: ${direction} does not open or alter an existing paused checkpoint or lock`,t=>{
+  const f=fixture(t,direction),file=path.join(f.root,'state.json');fs.writeFileSync(file,'PRIVATE_INVALID_CHECKPOINT');fs.mkdirSync(file+'.lock');fs.writeFileSync(path.join(file+'.lock','owner.json'),'KEEP_OWNER');
+  const result=f.run(['--dry-run-json','--yes']);succeeds(result);assert.equal(JSON.parse(result.stdout).verification.resumeEligibilityChecked,false);assert.equal(fs.readFileSync(file,'utf8'),'PRIVATE_INVALID_CHECKPOINT');assert.equal(fs.readFileSync(path.join(file+'.lock','owner.json'),'utf8'),'KEEP_OWNER');assert.deepEqual(mutations(f.calls()),[]);
+ });
+ test(`JSON preview: ${direction} validation errors emit no JSON or progress prefix`,t=>{
+  const f=fixture(t,direction);if(direction==='sheet-to-base')f.data.values[0][1]=[{name:'Missing token'}];else f.data.records[1].fields.Files=[{name:'Missing token'}];f.update();
+  const result=f.run(['--dry-run-json']);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/Invalid attachment data/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+ });
+ test(`JSON preview: ${direction} old human preview remains compatible`,t=>{
+  const f=fixture(t,direction),result=f.run(['--dry-run']);succeeds(result);assert.match(result.stdout,/^Read /);const p=JSON.parse(result.stdout.slice(result.stdout.indexOf('[')));assert(Array.isArray(p));assert.equal(result.stderr,'');assert.deepEqual(mutations(f.calls()),[]);
+ });
+ const required=direction==='sheet-to-base'?['--range','--attachment-col','--table-id','--base-attachment-field','--sheet-id','--spreadsheet-token']:['--table-id','--base-attachment-field','--sheet-id','--sheet-attachment-col','--spreadsheet-token'];
+ for(const missing of required)test(`JSON preview: ${direction} missing ${missing} refuses before CLI or prompts`,t=>{
+  const f=fixture(t,direction);f.args.splice(f.args.indexOf(missing),2);const result=f.run(['--dry-run-json','--yes']);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/requires complete migration parameters/);assert.deepEqual(f.calls(),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+ });
+}
+
+test('JSON preview: inspect-state remains mutually exclusive before any read or call',t=>{
+ const f=fixture(t),result=f.run(['--dry-run-json','--inspect-state',path.join(f.root,'missing-state.json')]);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/standalone read-only mode/);assert.deepEqual(f.calls(),[]);
+});
+
+test('JSON preview: a failed later page cannot produce a partial report',t=>{
+ const f=fixture(t);f.data.listOutputs=[{records:[f.data.records[0]],has_more:true,rev:1},{records:[f.data.records[1]],has_more:false,rev:2}];f.update();const result=f.run(['--dry-run-json']);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/revision changed/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'downloads')));
+});
+
+test('JSON preview: non-finite source numbers are rejected instead of misrepresented as null',t=>{
+ const f=fixture(t);f.data.commandReplies={'+record-list':{status:0,rawStdout:'{"records":[{"record_id":"rec-test","fields":{"Title":1e400,"Files":[]}}],"has_more":false}'}};f.update();const result=f.run(['--dry-run-json']);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/non-finite source numbers/);assert.deepEqual(mutations(f.calls()),[]);assert(!fs.existsSync(path.join(f.root,'state.json')));
+});
+
+for(const mapping of [null,'{}'])test(`JSON preview: forward missing creation mapping ${mapping} refuses before CLI`,t=>{
+ const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--field-map'),2);const result=f.run(['--dry-run-json',...(mapping===null?[]:['--field-map',mapping])]);refuses(result);assert.equal(result.stdout,'');assert.match(result.stderr,/requires complete migration parameters/);assert.deepEqual(f.calls(),[]);
+});
+
+test('JSON preview: default title-only creation remains available without ordinary mappings',t=>{
+ const f=fixture(t,'sheet-to-base');f.args.splice(f.args.indexOf('--field-map'),2);const r=machinePreview(f,['--title-field','Title']);assert.deepEqual(r.plan[0].fields,{'fld-title':'发票 2'});assert.equal(r.counts.recordsToCreate,1);
+});
+
+test('JSON preview: reverse alias and matching URL references use the normalized resource scope',t=>{
+ const f=fixture(t),r=machinePreview(f,['--direction','reverse','--sheet-url','https://example.feishu.cn/sheets/sheet-fixture','--base-url','https://example.feishu.cn/base/base-fixture']);assert.equal(r.direction,'base-to-sheet');assert.equal(r.scope.spreadsheet,'sheet-fixture');assert.equal(r.scope.parameters['base-token'],'base-fixture');
+});

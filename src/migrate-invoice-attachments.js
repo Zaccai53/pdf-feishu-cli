@@ -53,13 +53,14 @@ Options:
   --temp-dir                         Download cache directory. Default: OS temp dir.
   --command-timeout-seconds          Per lark-cli call SIGTERM budget, integer 1..2147483. Default: 300.
   --dry-run                          Read source data and print the migration plan without writes.
+  --dry-run-json                     Full-parameter preview: print one versioned JSON document; never execute or prompt.
   --yes                              In interactive mode, skip execution confirmation unless --dry-run is set.
 `;
 }
 
 function parseArgs(argv) {
   const inspecting = argv.some(value => value === "--inspect-state" || value.startsWith("--inspect-state="));
-  const booleanOptions = new Set(["dry-run", "help", "yes"]);
+  const booleanOptions = new Set(["dry-run", "dry-run-json", "help", "yes"]);
   const valueOptions = new Set([
     "direction", "sheet-url", "spreadsheet-token", "base-url", "sheet-id",
     "range", "header-range", "attachment-col", "base-token", "table-id",
@@ -1559,6 +1560,46 @@ async function reverseInteractiveSetup(args) {
   }
 }
 
+// A machine-readable preview has no interactive stdout and describes only
+// planned effects. It is evidence for review, never an executable checkpoint.
+function jsonPreview(rows, args) {
+  const forward = args.direction === "sheet-to-base";
+  const selected = forward ? rows.filter(row => row.attachments.length > 0) : rows;
+  const attachments = selected.reduce((count, row) => count + row.attachments.length, 0);
+  return {
+    format: "pdf-feishu-migration-preview", version: 1, dryRun: true,
+    generatedAt: new Date().toISOString(), direction: args.direction,
+    scope: migrationScope(args),
+    countsBasis: "full-plan-before-resume",
+    counts: {
+      sourceRows: rows.length, plannedRows: selected.length,
+      rowsWithAttachments: selected.filter(row => row.attachments.length > 0).length,
+      attachments,
+      recordsToCreate: forward ? selected.filter(row => !row.recordId).length : 0,
+      attachmentsToUpload: forward ? attachments : 0,
+      attachmentsToDownload: attachments,
+      cellsToWrite: forward ? 0 : selected.reduce((count, row) => count + Object.keys(row.sheetCells).length, 0),
+    },
+    verification: { sourceRead: true, downloadAccessChecked: false, targetWriteAccessChecked: false, resumeEligibilityChecked: false },
+    plan: selected.map(row => forward ? {
+      row: row.rowNumber, record_id: row.recordId || null,
+      operation: row.recordId ? "append-attachments" : "create-record-and-append",
+      fields: row.recordId ? {} : row.cells, attachments: row.attachments,
+    } : {
+      record_id: row.recordId, sheet_row: row.sheetRow,
+      sheet_cells: row.sheetCells, attachments: row.attachments,
+    }),
+  };
+}
+
+function writeJsonPreview(rows, args) {
+  const text = JSON.stringify(jsonPreview(rows, args), (_key, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Cannot preview non-finite source numbers as JSON; no migration writes were performed.");
+    return value;
+  }, 2);
+  process.stdout.write(`${text}\n`);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -1569,11 +1610,22 @@ async function main() {
     process.stdout.write(`${JSON.stringify(inspectCheckpoint(args["inspect-state"]), null, 2)}\n`);
     return;
   }
+  if (args["dry-run-json"]) args["dry-run"] = true;
   commandTimeoutSeconds = Number(args["command-timeout-seconds"] || 300);
   args.identity ||= "user";
   args.direction ||= "sheet-to-base";
   if (args.direction === "reverse") args.direction = "base-to-sheet";
   normalizeResourceReferences(args);
+  if (args["dry-run-json"]) {
+    const names = args.direction === "base-to-sheet"
+      ? ["base-token", "table-id", "base-attachment-field", "sheet-id", "sheet-attachment-col"]
+      : ["base-token", "table-id", "base-attachment-field", "sheet-id", "range", "attachment-col"];
+    const missingCreationFields = args.direction === "sheet-to-base" && !args["record-id-col"]
+      && !args["title-field"] && !Object.keys(readFieldMap(args["field-map"])).length;
+    if (names.some(name => !args[name]) || (!args["sheet-url"] && !args["spreadsheet-token"]) || missingCreationFields) {
+      throw new Error("--dry-run-json requires complete migration parameters; use ordinary --dry-run for the interactive wizard.");
+    }
+  }
   if (args.direction === "base-to-sheet") {
     const wantsReverseInteractive = !args["table-id"] || !args["base-attachment-field"] || !args["sheet-id"] || !args["sheet-attachment-col"];
     if (wantsReverseInteractive) {
@@ -1589,7 +1641,14 @@ async function main() {
     const baseRows = listBaseRows(args, fields);
     const rows = buildReverseRows(baseRows, args, fieldMap);
     const actionable = rows.filter((row) => row.attachments.length > 0);
-    console.log(`Read ${rows.length} Base records; ${actionable.length} records contain attachments.`);
+    const progress = `Read ${rows.length} Base records; ${actionable.length} records contain attachments.`;
+    if (args["dry-run-json"]) {
+      // Serialize before printing progress so failures leave stdout empty.
+      writeJsonPreview(rows, args);
+      console.error(progress);
+      return;
+    }
+    console.log(progress);
     if (args["dry-run"]) {
       console.log(JSON.stringify(rows.map((row) => ({
         record_id: row.recordId,
@@ -1620,7 +1679,13 @@ async function main() {
   const rows = buildRows(values, args, rangeInfo, fieldMap);
   const actionable = rows.filter((row) => row.attachments.length > 0);
 
-  console.log(`Read ${rows.length} rows; ${actionable.length} rows contain attachments.`);
+  const progress = `Read ${rows.length} rows; ${actionable.length} rows contain attachments.`;
+  if (args["dry-run-json"]) {
+    writeJsonPreview(rows, args);
+    console.error(progress);
+    return;
+  }
+  console.log(progress);
   if (args["dry-run"]) {
     console.log(JSON.stringify(actionable.map((row) => ({
       row: row.rowNumber,
