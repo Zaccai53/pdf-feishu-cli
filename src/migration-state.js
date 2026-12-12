@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const os = require("os");
+const { parseCheckpointJson } = require("./checkpoint-json");
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -124,7 +125,7 @@ function validateProgress(state, scope, plan, file) {
 }
 
 function prepareState(file, scope, plan) {
-  const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  const state = fs.existsSync(file) ? parseCheckpointJson(fs.readFileSync(file), { operation: "resume", allowBom: false }) : {};
   if (!isObject(state)) throw new Error(`Invalid resume state; original file was retained: ${file}`);
   if (Object.hasOwn(state, "unconfirmedCreation")) {
     throw new Error(`Unconfirmed Base record creation for row ${state.unconfirmedCreation?.rowNumber ?? "unknown"}; review the target and retained checkpoint before continuing. No migration writes were performed: ${file}`);

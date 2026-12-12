@@ -91,3 +91,29 @@ test('Checkpoint links: existing directory aliases remain supported', t => {
   const target=location(t),root=path.dirname(target),alias=path.join(root,'directory-alias');fs.symlinkSync(root,alias,'dir');
   withStateLock(path.join(alias,'checkpoint.json'),()=>saveState(path.join(alias,'checkpoint.json'),{stage:'new'}));assert.deepEqual(JSON.parse(fs.readFileSync(target)),{stage:'new'});assert(fs.lstatSync(alias).isSymbolicLink());
 });
+
+for (const [label, raw, error] of [
+  ['discarded forward progress', '{"rows":{"2":{"recordId":"rec-saved"}},"rows":{}}', /duplicate JSON key/],
+  ['discarded reverse progress', '{"records":{"rec-saved":{"complete":true}},"records":{}}', /duplicate JSON key/],
+  ['escaped equivalent key', '{"rows":{},"\\u0072ows":{}}', /duplicate JSON key/],
+  ['nested overwritten receipt', '{"rows":{"2":{"recordId":"rec-saved","uploadedTokens":{"token":{"name":"invoice.pdf","name":"changed.pdf"}}}}}', /duplicate JSON key/],
+  ['unknown duplicate keys', '{"metadata":{"private":"FIRST","private":"SECOND"}}', /duplicate JSON key/],
+  ['malformed UTF-8', Buffer.concat([Buffer.from('{"metadata":"PRIVATE_'), Buffer.from([255]), Buffer.from('"}')]), /valid UTF-8 JSON/],
+  ['deep JSON', '{"metadata":'+'['.repeat(300)+'0'+']'.repeat(300)+'}', /deeply nested/],
+  ['UTF-8 BOM retains previous rejection', Buffer.from('\ufeff{}'), /valid UTF-8 JSON/],
+]) test(`Checkpoint JSON: ${label} cannot initialize or replace retained state`, t => {
+  const file = location(t), bytes = Buffer.from(raw); fs.writeFileSync(file, bytes);
+  const before = fs.statSync(file);
+  assert.throws(() => prepareState(file, {}, []), error);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal(fs.statSync(file).ino, before.ino);
+  assert.equal(fs.statSync(file).mtimeMs, before.mtimeMs);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['checkpoint.json']);
+});
+
+test('Checkpoint JSON: valid Unicode, literal replacement characters and separate same-name keys retain normal resume', t => {
+  const file = location(t), metadata = { label: '发票 🧾 �', left: { value: 0 }, right: { value: false } };
+  const original = prepareState(file, {}, []); original.metadata = metadata; saveState(file, original);
+  assert.deepEqual(prepareState(file, {}, []), original);
+  assert.deepEqual(prepareState(file, {}, []).metadata, metadata);
+});

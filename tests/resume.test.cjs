@@ -2435,6 +2435,8 @@ function legacyWrappedCli(f){
  assert(source.includes('if (value.text)')&&source.includes('if (value.name)')&&source.includes('if (value.value)'));
  const file=path.join(f.root,'legacy-cli.js');fs.writeFileSync(file,source);
  fs.copyFileSync(path.join(path.dirname(cli),'migration-state.js'),path.join(f.root,'migration-state.js'));
+ const jsonParser=path.join(path.dirname(cli),'checkpoint-json.js');
+ if(fs.existsSync(jsonParser))fs.copyFileSync(jsonParser,path.join(f.root,'checkpoint-json.js'));
  const inspection=path.join(path.dirname(cli),'checkpoint-inspection.js');
  if(fs.existsSync(inspection))fs.copyFileSync(inspection,path.join(f.root,'checkpoint-inspection.js'));
  return file;
@@ -2562,3 +2564,43 @@ test('CLI byte integrity: nonzero command with corrupt diagnostics still reports
  const f = fixture(t); f.data.commandReplies = { '+record-list': { stderrBase64: Buffer.from([255]).toString('base64'), status: 2 } }; f.update();
  const result = f.run(); refuses(result); assert.match(result.stderr, /exit 2/); assert.deepEqual(mutations(f.calls()), []);
 });
+
+for (const direction of ['sheet-to-base', 'base-to-sheet']) {
+  for (const escaped of [false, true]) test(`Checkpoint JSON execution: ${direction} ${escaped?'escaped ':''}duplicate progress stops before replay`, t => {
+    const f = fixture(t, direction); succeeds(f.run());
+    const stateFile = path.join(f.root, 'state.json'), key = direction === 'sheet-to-base' ? 'rows' : 'records';
+    const spelling = escaped ? '\\u0072' + key.slice(1) : key;
+    const original = fs.readFileSync(stateFile, 'utf8');
+    const broken = original.trimEnd().slice(0, -1) + ',"' + spelling + '":{}}';
+    fs.writeFileSync(stateFile, broken); const before = f.calls().length;
+    const cells = fs.readFileSync(path.join(f.root, 'cells.json'));
+    const created = fs.existsSync(path.join(f.root,'created-records.json')) ? fs.readFileSync(path.join(f.root,'created-records.json')) : null;
+    const appended = fs.existsSync(path.join(f.root,'appended-attachments.json')) ? fs.readFileSync(path.join(f.root,'appended-attachments.json')) : null;
+    const downloads = exportFiles(path.join(f.root, direction === 'sheet-to-base' ? 'cache' : 'downloads')).map(file => [file, fs.readFileSync(file)]);
+    const result = f.run(); refuses(result); assert.match(result.stderr, /duplicate JSON key/);
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), broken);
+    assert.deepEqual(mutations(f.calls().slice(before)), []);
+    assert.deepEqual(fs.readFileSync(path.join(f.root, 'cells.json')), cells);
+    if (created) assert.deepEqual(fs.readFileSync(path.join(f.root,'created-records.json')), created);
+    if (appended) assert.deepEqual(fs.readFileSync(path.join(f.root,'appended-attachments.json')), appended);
+    for (const [file, bytes] of downloads) assert.deepEqual(fs.readFileSync(file), bytes);
+    assert(!fs.existsSync(stateFile + '.lock'));
+  });
+
+  test(`Checkpoint JSON execution: ${direction} malformed UTF-8 retains exact bytes and performs no mutations`, t => {
+    const f = fixture(t, direction); succeeds(f.run());
+    const stateFile = path.join(f.root,'state.json'), original = fs.readFileSync(stateFile);
+    const broken = Buffer.concat([original.subarray(0, original.lastIndexOf(125)), Buffer.from(',"metadata":"PRIVATE_'), Buffer.from([255]), Buffer.from('"}')]);
+    fs.writeFileSync(stateFile, broken); const before = f.calls().length;
+    const result = f.run(); refuses(result); assert.match(result.stderr, /valid UTF-8 JSON/); assert(!result.stderr.includes('PRIVATE_'));
+    assert.deepEqual(fs.readFileSync(stateFile), broken); assert.deepEqual(mutations(f.calls().slice(before)), []);
+    assert(!fs.existsSync(stateFile + '.lock'));
+  });
+
+  test(`Checkpoint JSON execution: ${direction} valid Unicode metadata preserves completed receipts`, t => {
+    const f = fixture(t, direction); succeeds(f.run()); const stateFile = path.join(f.root,'state.json');
+    const state = f.state(); state.metadata = { title:'发票🧾�', first:{key:'same'}, second:{key:'same'} }; fs.writeFileSync(stateFile, JSON.stringify(state));
+    const before = f.calls().length; succeeds(f.run()); assert.deepEqual(mutations(f.calls().slice(before)), []);
+    assert.deepEqual(f.state().metadata, state.metadata); assert(!fs.existsSync(stateFile + '.lock'));
+  });
+}

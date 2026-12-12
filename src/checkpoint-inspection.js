@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { TextDecoder } = require('node:util');
+const { parseCheckpointJson } = require('./checkpoint-json');
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value, key) => Object.hasOwn(value, key);
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -11,43 +11,6 @@ const identifier = value => typeof value === 'string' && value.trim() && value =
 const timestamp = value => typeof value === 'string' && identifier(value) && Number.isFinite(Date.parse(value));
 const ordered = entries => entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 const invalid = () => { throw new Error('Cannot inspect checkpoint: invalid progress structure; original file was not changed.'); };
-
-// JSON.parse validates syntax first. Walk its source to reject repeated keys,
-// including escaped spellings, before an overwritten marker can hide a hold.
-function uniqueKeys(text) {
-  let index = 0;
-  const space = () => { while (/[\x20\t\r\n]/.test(text[index] || '') && index < text.length) index += 1; };
-  const string = () => {
-    const start = index++;
-    while (index < text.length) {
-      if (text[index] === '\\') index += 2;
-      else if (text[index++] === '"') break;
-    }
-    return JSON.parse(text.slice(start, index));
-  };
-  const walk = depth => {
-    if (depth > 256) throw new Error('Cannot inspect checkpoint: JSON is too deeply nested; original file was not changed.');
-    space();
-    if (text[index] === '{') {
-      index += 1; space(); const keys = new Set();
-      if (text[index] === '}') { index += 1; return; }
-      while (true) {
-        space(); const key = string();
-        if (keys.has(key)) throw new Error('Cannot inspect checkpoint: duplicate JSON key; original file was not changed.');
-        keys.add(key); space(); index += 1; walk(depth + 1); space();
-        if (text[index++] === '}') return;
-      }
-    }
-    if (text[index] === '[') {
-      index += 1; space();
-      if (text[index] === ']') { index += 1; return; }
-      while (true) { walk(depth + 1); space(); if (text[index++] === ']') return; }
-    }
-    if (text[index] === '"') { string(); return; }
-    while (index < text.length && !/[\x20\t\r\n,\]}]/.test(text[index])) index += 1;
-  };
-  walk(0);
-}
 
 function bytes(receipt) {
   if (!own(receipt, 'size') && !own(receipt, 'sha256')) return { byteEvidence: 'not-recorded' };
@@ -160,10 +123,7 @@ function inspectCheckpoint(file) {
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);
   }
-  let text, state;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); state = JSON.parse(text); }
-  catch { throw new Error('Cannot inspect checkpoint: expected valid UTF-8 JSON; original file was not changed.'); }
-  uniqueKeys(text);
+  const state = parseCheckpointJson(raw);
   const report = summarizeCheckpoint(state);
   return { ...report, checkpointBytes: raw.length, checkpointSha256: crypto.createHash('sha256').update(raw).digest('hex') };
 }
